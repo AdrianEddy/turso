@@ -83,6 +83,15 @@ struct FileShadow {
     durable: Vec<u8>,
     /// Writes/truncates issued since the last fsync, in submission order.
     unsynced: Vec<UnsyncedOp>,
+    io_counts: FileIoCounts,
+}
+
+/// How many calls that change a file, and how many fsyncs, it has received.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileIoCounts {
+    /// `pwrite`, `pwritev` and `truncate` calls.
+    pub writes: usize,
+    pub syncs: usize,
 }
 
 impl FileShadow {
@@ -241,6 +250,17 @@ impl UnreliableIo {
             .collect()
     }
 
+    /// The writes and fsyncs `path` has received so far.
+    pub fn io_counts(&self, path: &str) -> FileIoCounts {
+        self.state
+            .files
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|shadow| shadow.lock().unwrap().io_counts)
+            .unwrap_or_default()
+    }
+
     /// True when `path` has writes not yet covered by a successful fsync.
     pub fn has_unsynced_writes(&self, path: &str) -> bool {
         self.state
@@ -341,14 +361,14 @@ impl File for UnreliableFile {
         buffer: Arc<Buffer>,
         c: Completion,
     ) -> turso_core::Result<Completion> {
-        self.shadow
-            .lock()
-            .unwrap()
-            .unsynced
-            .push(UnsyncedOp::Write {
+        {
+            let mut shadow = self.shadow.lock().unwrap();
+            shadow.io_counts.writes += 1;
+            shadow.unsynced.push(UnsyncedOp::Write {
                 pos: pos as usize,
                 data: buffer.as_slice().to_vec(),
             });
+        }
         self.inner.pwrite(pos, buffer, c)
     }
 
@@ -360,6 +380,7 @@ impl File for UnreliableFile {
     ) -> turso_core::Result<Completion> {
         {
             let mut shadow = self.shadow.lock().unwrap();
+            shadow.io_counts.writes += 1;
             let mut off = pos as usize;
             for buffer in &buffers {
                 shadow.unsynced.push(UnsyncedOp::Write {
@@ -403,16 +424,22 @@ impl File for UnreliableFile {
                 *snapshot = Some(self.state.build_crash_snapshot(&self.path));
             }
         }
-        self.shadow.lock().unwrap().promote_all();
+        {
+            let mut shadow = self.shadow.lock().unwrap();
+            shadow.io_counts.syncs += 1;
+            shadow.promote_all();
+        }
         self.inner.sync(c, sync_type)
     }
 
     fn truncate(&self, len: u64, c: Completion) -> turso_core::Result<Completion> {
-        self.shadow
-            .lock()
-            .unwrap()
-            .unsynced
-            .push(UnsyncedOp::Truncate { len: len as usize });
+        {
+            let mut shadow = self.shadow.lock().unwrap();
+            shadow.io_counts.writes += 1;
+            shadow
+                .unsynced
+                .push(UnsyncedOp::Truncate { len: len as usize });
+        }
         self.inner.truncate(len, c)
     }
 
