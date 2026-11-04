@@ -17,9 +17,9 @@
 //! without any fsync covering its frames.
 //!
 //! The other side of that commit fsync: a commit that wrote nothing has
-//! nothing to make durable, so it must not fsync the WAL. The exception is
-//! frames that no fsync has covered yet (from NORMAL or OFF commits, raw
-//! frame inserts, cache spills): it still fsyncs those, once.
+//! nothing to make durable, so it must not write to or fsync the WAL. The
+//! exception is frames that no fsync has covered yet (from NORMAL or OFF
+//! commits, raw frame inserts, cache spills): it still fsyncs those, once.
 //!
 //! The crash model is the shared [`crate::unreliable_io::UnreliableIo`]: every
 //! write is volatile until the file it targets is fsynced; at the simulated
@@ -438,6 +438,34 @@ fn full_commit_that_wrote_nothing_after_a_write_does_no_wal_io() -> anyhow::Resu
     conn.execute("PRAGMA synchronous=FULL")?;
     conn.execute("CREATE TABLE t1(a)")?;
     conn.execute("INSERT INTO t1 VALUES (1)")?;
+
+    let wal_path = format!("{db_path_sim}-wal");
+    let before = io.io_counts(&wal_path);
+    conn.execute("BEGIN IMMEDIATE")?;
+    conn.execute("COMMIT")?;
+    assert_eq!(io.io_counts(&wal_path), before);
+    Ok(())
+}
+
+/// The same right after a checkpoint reset the WAL: the new WAL header is
+/// due before the next frame, not at a commit that has no frames.
+#[test]
+fn full_commit_that_wrote_nothing_after_wal_reset_does_no_wal_io() -> anyhow::Result<()> {
+    let db_path_sim = "full-commit-wrote-nothing-after-wal-reset.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path_sim,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+    conn.execute("CREATE TABLE t1(a)")?;
+    conn.execute("INSERT INTO t1 VALUES (1)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
 
     let wal_path = format!("{db_path_sim}-wal");
     let before = io.io_counts(&wal_path);
