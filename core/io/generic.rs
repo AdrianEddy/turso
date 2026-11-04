@@ -70,6 +70,8 @@ impl File for GenericFile {
         Ok(())
     }
 
+    /// Reads until the buffer is full or the file ends, so a read shorter than
+    /// the buffer always means end of file.
     #[instrument(skip(self, c), level = Level::TRACE)]
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
         let mut file = self.file.write();
@@ -78,7 +80,16 @@ impl File for GenericFile {
             let r = c.as_read();
             let buf = r.buf();
             let buf = buf.as_mut_slice();
-            file.read(buf).map_err(|e| io_error(e, "pread"))? as i32
+            let mut total_read = 0usize;
+            while total_read < buf.len() {
+                match file.read(&mut buf[total_read..]) {
+                    Ok(0) => break,
+                    Ok(n) => total_read += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(io_error(e, "pread")),
+                }
+            }
+            total_read as i32
         };
         c.complete(nr);
         Ok(c)

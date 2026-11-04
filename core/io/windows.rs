@@ -59,9 +59,56 @@ where
     })
 }
 
+/// Issue a single overlapped `ReadFile` and wait for it to complete on the
+/// thread-local event. Returns the byte count, 0 at end of file.
+fn read_chunk(handle: HANDLE, event: HANDLE, pos: u64, data: &mut [u8]) -> Result<usize> {
+    let mut overlapped = overlapped_at(pos);
+    overlapped.hEvent = event;
+    let mut bytes_read: u32 = 0;
+    let issued = unsafe {
+        ReadFile(
+            handle,
+            data.as_mut_ptr(),
+            data.len() as u32,
+            &mut bytes_read,
+            &mut overlapped,
+        )
+    };
+
+    // Three completion paths on an overlapped handle:
+    //  1. ReadFile returns TRUE: synchronous completion. bytes_read
+    //     already holds the count.
+    //  2. ReadFile returns FALSE / ERROR_IO_PENDING: I/O is in flight.
+    //     Wait on the event, then GetOverlappedResult to read the
+    //     final byte count.
+    //  3. ReadFile returns FALSE / ERROR_HANDLE_EOF: synchronous EOF.
+    if issued == FALSE {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_HANDLE_EOF {
+            return Ok(0);
+        }
+        if error != ERROR_IO_PENDING {
+            return Err(last_os_error("pread"));
+        }
+        let wait = unsafe { WaitForSingleObject(event, INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(last_os_error("pread WaitForSingleObject"));
+        }
+        let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes_read, FALSE) };
+        if ok == FALSE {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_HANDLE_EOF {
+                return Ok(0);
+            }
+            return Err(last_os_error("pread GetOverlappedResult"));
+        }
+    }
+    Ok(bytes_read as usize)
+}
+
 /// Issue a single overlapped `WriteFile` and wait for it to complete on the
 /// thread-local event. Returns the byte count, mirroring the three completion
-/// paths described on `pread`.
+/// paths described on `read_chunk`.
 fn write_chunk(handle: HANDLE, event: HANDLE, pos: u64, data: &[u8]) -> Result<usize> {
     let mut overlapped = overlapped_at(pos);
     overlapped.hEvent = event;
@@ -272,63 +319,31 @@ impl File for WindowsFile {
         Ok(())
     }
 
+    /// Reads until the buffer is full or the file ends, so a read shorter than
+    /// the buffer always means end of file. A single `ReadFile` may return
+    /// fewer bytes than are available, for example on network file systems.
     #[instrument(skip(self, c), level = Level::TRACE)]
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
-        with_io_event(|event| {
-            let mut overlapped = overlapped_at(pos);
-            overlapped.hEvent = event;
-            let mut bytes_read: u32 = 0;
-
-            let issued = unsafe {
-                let r = c.as_read();
-                let buf = r.buf();
-                let slice = buf.as_mut_slice();
-                ReadFile(
-                    self.handle,
-                    slice.as_mut_ptr(),
-                    slice.len() as u32,
-                    &mut bytes_read,
-                    &mut overlapped,
-                )
-            };
-
-            // Three completion paths on an overlapped handle:
-            //  1. ReadFile returns TRUE: synchronous completion. bytes_read
-            //     already holds the count.
-            //  2. ReadFile returns FALSE / ERROR_IO_PENDING: I/O is in flight.
-            //     Wait on the event, then GetOverlappedResult to read the
-            //     final byte count.
-            //  3. ReadFile returns FALSE / ERROR_HANDLE_EOF: synchronous EOF.
-            if issued == FALSE {
-                let error = unsafe { GetLastError() };
-                if error == ERROR_HANDLE_EOF {
-                    c.complete(0);
-                    return Ok(c);
+        let total_read = {
+            let r = c.as_read();
+            let buf = r.buf();
+            let slice = buf.as_mut_slice();
+            let mut total_read = 0usize;
+            while total_read < slice.len() {
+                let remaining = &mut slice[total_read..];
+                let read = with_io_event(|event| {
+                    read_chunk(self.handle, event, pos + total_read as u64, remaining)
+                })?;
+                if read == 0 {
+                    break;
                 }
-                if error != ERROR_IO_PENDING {
-                    return Err(last_os_error("pread"));
-                }
-                let wait = unsafe { WaitForSingleObject(event, INFINITE) };
-                if wait != WAIT_OBJECT_0 {
-                    return Err(last_os_error("pread WaitForSingleObject"));
-                }
-                let ok = unsafe {
-                    GetOverlappedResult(self.handle, &overlapped, &mut bytes_read, FALSE)
-                };
-                if ok == FALSE {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_HANDLE_EOF {
-                        c.complete(0);
-                        return Ok(c);
-                    }
-                    return Err(last_os_error("pread GetOverlappedResult"));
-                }
+                total_read += read;
             }
-
-            trace!("pread n: {}", bytes_read);
-            c.complete(bytes_read as i32);
-            Ok(c)
-        })
+            total_read
+        };
+        trace!("pread n: {}", total_read);
+        c.complete(total_read as i32);
+        Ok(c)
     }
 
     #[instrument(skip(self, c, buffer), level = Level::TRACE)]

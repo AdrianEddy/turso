@@ -313,28 +313,43 @@ impl File for UnixFile {
         Ok(())
     }
 
+    /// Reads until the buffer is full or the file ends, so a read shorter than
+    /// the buffer always means end of file. A single `pread` may return fewer
+    /// bytes than are available, for example on network file systems.
     #[instrument(err, skip_all, level = Level::TRACE)]
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
-        let result = unsafe {
+        let total_read = {
             let r = c.as_read();
             let buf = r.buf();
             let slice = buf.as_mut_slice();
-            libc::pread(
-                self.file.as_raw_fd(),
-                slice.as_mut_ptr() as *mut libc::c_void,
-                slice.len(),
-                pos as libc::off_t,
-            )
+            let mut total_read = 0usize;
+            while total_read < slice.len() {
+                let remaining = &mut slice[total_read..];
+                let result = unsafe {
+                    libc::pread(
+                        self.file.as_raw_fd(),
+                        remaining.as_mut_ptr() as *mut libc::c_void,
+                        remaining.len(),
+                        (pos + total_read as u64) as libc::off_t,
+                    )
+                };
+                if result == -1 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(io_error(e, "pread"));
+                }
+                if result == 0 {
+                    break;
+                }
+                total_read += result as usize;
+            }
+            total_read
         };
-        if result == -1 {
-            let e = std::io::Error::last_os_error();
-            Err(io_error(e, "pread"))
-        } else {
-            trace!("pread n: {}", result);
-            // Read succeeded immediately
-            c.complete(result as i32);
-            Ok(c)
-        }
+        trace!("pread n: {}", total_read);
+        c.complete(total_read as i32);
+        Ok(c)
     }
 
     #[instrument(err, skip_all, level = Level::TRACE)]
