@@ -190,7 +190,9 @@ pub struct SharedWalTestingSnapshot {
     pub frame_index_overflowed: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+/// The cipher and key of an encrypted database. `Debug` does not print the
+/// key, and dropping the options zeroes it.
+#[derive(Clone, Default)]
 pub struct EncryptionOpts {
     pub cipher: String,
     pub hexkey: String,
@@ -218,6 +220,40 @@ impl EncryptionOpts {
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
         cipher.check_key_size(&key)?;
         Ok((cipher, key))
+    }
+
+    /// Options for `cipher` with a key given as raw bytes, so that the caller
+    /// does not have to make a hex copy of its key.
+    pub fn with_key(cipher: impl Into<String>, key: &[u8]) -> Self {
+        let mut hexkey = vec![0; key.len() * 2];
+        hex::encode_to_slice(key, &mut hexkey).expect("the buffer holds two digits per byte");
+        Self {
+            cipher: cipher.into(),
+            hexkey: String::from_utf8(hexkey).expect("hex digits are ASCII"),
+        }
+    }
+}
+
+impl fmt::Debug for EncryptionOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptionOpts")
+            .field("cipher", &self.cipher)
+            .field("hexkey", &"<encryption key redacted>")
+            .finish()
+    }
+}
+
+impl Drop for EncryptionOpts {
+    fn drop(&mut self) {
+        // Moves the key's buffer out of the string without copying it.
+        let mut hexkey = std::mem::take(&mut self.hexkey).into_bytes();
+        hexkey.resize(hexkey.capacity(), 0);
+        for byte in hexkey.iter_mut() {
+            // SAFETY: `byte` is a valid, aligned and exclusive reference.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
     }
 }
 

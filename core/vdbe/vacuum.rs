@@ -294,10 +294,8 @@ fn vacuum_temp_db_encryption(
             "encrypted in-place VACUUM temp database requires source encryption key".to_string(),
         )
     })?;
-    let encryption_opts = EncryptionOpts {
-        cipher: cipher_mode.to_string(),
-        hexkey: hex::encode(encryption_key.as_slice()),
-    };
+    let encryption_opts =
+        EncryptionOpts::with_key(cipher_mode.to_string(), encryption_key.as_slice());
     Ok((Some(encryption_opts), Some(encryption_key)))
 }
 

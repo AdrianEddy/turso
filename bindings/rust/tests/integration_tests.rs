@@ -3080,3 +3080,43 @@ async fn test_wal_state_counts_frames_and_backfilled_frames() {
     assert_eq!(after.wal_max_frame, before.wal_max_frame);
     assert_eq!(after.backfilled, before.wal_max_frame);
 }
+
+#[tokio::test]
+async fn test_encryption_with_raw_key() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_file = temp_dir.path().join("test-encrypted-raw-key.db");
+    let db_file = db_file.to_str().unwrap();
+    let hexkey = "5a".repeat(32);
+
+    let opts = EncryptionOpts::with_key("aegis256", &[0x5a; 32]);
+    assert!(
+        !format!("{opts:?}").contains(&hexkey),
+        "Debug must not print the key"
+    );
+    {
+        let db = Builder::new_local(db_file)
+            .experimental_encryption(true)
+            .with_encryption(opts)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE t1(a)", ()).await.unwrap();
+        conn.execute("INSERT INTO t1 VALUES (1)", ()).await.unwrap();
+    }
+
+    // The raw key and its hex digits are the same key.
+    let db = Builder::new_local(db_file)
+        .experimental_encryption(true)
+        .with_encryption(EncryptionOpts {
+            cipher: "aegis256".to_string(),
+            hexkey,
+        })
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT a FROM t1", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+}
