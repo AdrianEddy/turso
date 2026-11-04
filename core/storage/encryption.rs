@@ -89,24 +89,49 @@ impl EncryptionKey {
         Self::Key128(key)
     }
 
+    /// Decodes the key straight into the returned key, so no copy of it is
+    /// left behind in freed memory.
     pub fn from_hex_string(s: &str) -> Result<Self> {
         let hex_str = s.trim();
-        let bytes = hex::decode(hex_str)
-            .map_err(|e| LimboError::InvalidArgument(format!("Invalid hex string: {e}")))?;
+        let invalid =
+            |e: hex::FromHexError| LimboError::InvalidArgument(format!("Invalid hex string: {e}"));
+        let mut key = match hex_str.len() {
+            32 => Self::Key128([0; 16]),
+            64 => Self::Key256([0; 32]),
+            digits => {
+                // No key has this length. Report what decoding the string
+                // would report first, as `hex::decode` does: an odd number of
+                // digits, then the first byte that isn't a hex digit, and
+                // only then the length of the key it would decode to.
+                if digits % 2 != 0 {
+                    return Err(invalid(hex::FromHexError::OddLength));
+                }
+                if let Some((index, byte)) = hex_str
+                    .bytes()
+                    .enumerate()
+                    .find(|(_, byte)| !byte.is_ascii_hexdigit())
+                {
+                    return Err(invalid(hex::FromHexError::InvalidHexCharacter {
+                        c: char::from(byte),
+                        index,
+                    }));
+                }
+                return Err(LimboError::InvalidArgument(format!(
+                    "Hex string must decode to exactly 16 or 32 bytes, got {}",
+                    digits / 2
+                )));
+            }
+        };
+        // On a bad digit `key` is dropped here, and its `Drop` zeroes the
+        // bytes decoded before that digit.
+        hex::decode_to_slice(hex_str, key.as_mut_slice()).map_err(invalid)?;
+        Ok(key)
+    }
 
-        match bytes.len() {
-            16 => {
-                let key: [u8; 16] = bytes.try_into().unwrap();
-                Ok(Self::Key128(key))
-            }
-            32 => {
-                let key: [u8; 32] = bytes.try_into().unwrap();
-                Ok(Self::Key256(key))
-            }
-            _ => Err(LimboError::InvalidArgument(format!(
-                "Hex string must decode to exactly 16 or 32 bytes, got {}",
-                bytes.len()
-            ))),
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Key128(key) => key,
+            Self::Key256(key) => key,
         }
     }
 
@@ -1214,6 +1239,44 @@ mod tests {
         12,
         "Hello, AES-128-GCM!"
     );
+
+    #[test]
+    fn test_hex_key_must_have_32_or_64_valid_digits() {
+        let key = EncryptionKey::from_hex_string(&"ab".repeat(16)).unwrap();
+        assert_eq!(key.as_slice(), &[0xab; 16]);
+        let key = EncryptionKey::from_hex_string(&"0f".repeat(32)).unwrap();
+        assert_eq!(key.as_slice(), &[0x0f; 32]);
+        // The errors `hex::decode` gave, in its order, whatever the length.
+        let message = |hex: &str| match EncryptionKey::from_hex_string(hex) {
+            Err(LimboError::InvalidArgument(message)) => message,
+            other => panic!("{hex:?}: {other:?}"),
+        };
+        assert_eq!(
+            message(&"ab".repeat(24)),
+            "Hex string must decode to exactly 16 or 32 bytes, got 24"
+        );
+        assert_eq!(
+            message(""),
+            "Hex string must decode to exactly 16 or 32 bytes, got 0"
+        );
+        assert_eq!(
+            message(&"ab".repeat(16)[1..]),
+            "Invalid hex string: Odd number of digits"
+        );
+        assert_eq!(
+            message("zz"),
+            "Invalid hex string: Invalid character 'z' at position 0"
+        );
+        assert_eq!(
+            message(&"zz".repeat(16)),
+            "Invalid hex string: Invalid character 'z' at position 0"
+        );
+        let bad_last_digit = format!("{}0z", "0f".repeat(31));
+        assert_eq!(
+            message(&bad_last_digit),
+            "Invalid hex string: Invalid character 'z' at position 63"
+        );
+    }
 
     #[test]
     fn test_page_1_encrypt_decrypt_round_trip_with_ad() {
