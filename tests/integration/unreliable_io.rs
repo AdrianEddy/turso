@@ -22,6 +22,14 @@
 //!   files keep only their durable bytes — also a legal outcome, because
 //!   the kernel may write back some dirty pages while others never reach
 //!   the platter.
+//! - Power loss during the nth fsync from now, whichever file it syncs:
+//!   [`UnreliableIo::crash_on_nth_sync`]. [`UnreliableIo::sync_count`] tells
+//!   how many fsyncs a workload issues, so a test can crash at each in turn.
+//!
+//! [`UnreliableIo::set_surviving_writes`] chooses which of the crash-target
+//! file's unsynced writes survive; see [`SurvivingWrites`]. The process keeps
+//! running after the crash point, so a test notices it by polling
+//! [`UnreliableIo::take_crash_snapshot`].
 //!
 //! To reopen a database on a materialized post-crash image, write each
 //! file's bytes to disk and open with the regular platform IO.
@@ -35,6 +43,7 @@
 //! errors, reordered writeback — belong in this module too.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use turso_core::{
@@ -54,6 +63,25 @@ pub enum SyncFailure {
     Completed,
 }
 
+/// Which of the crash-target file's unsynced writes reach the disk at the
+/// simulated power loss. Writes are counted in submission order from 0.
+#[derive(Clone, Copy, Debug)]
+pub enum SurvivingWrites {
+    /// No unsynced write or truncate survives.
+    None,
+    /// Writes 0, 2, 4, ... survive; truncates are lost.
+    EveryOther,
+    /// Writes `0..k` survive whole, together with the truncates issued among
+    /// them. Write `k` survives up to the first 512-byte boundary of the file
+    /// strictly inside it; a write that crosses no such boundary lies within
+    /// one sector, which the disk writes whole, so it survives whole. Later
+    /// writes and truncates are lost. `Prefix(usize::MAX)` keeps everything:
+    /// the data reached the disk but the fsync never returned.
+    Prefix(usize),
+}
+
+const SECTOR_SIZE: usize = 512;
+
 /// A single not-yet-durable file mutation.
 enum UnsyncedOp {
     Write { pos: usize, data: Vec<u8> },
@@ -63,13 +91,7 @@ enum UnsyncedOp {
 impl UnsyncedOp {
     fn apply(&self, image: &mut Vec<u8>) {
         match self {
-            UnsyncedOp::Write { pos, data } => {
-                let end = pos + data.len();
-                if image.len() < end {
-                    image.resize(end, 0);
-                }
-                image[*pos..end].copy_from_slice(data);
-            }
+            UnsyncedOp::Write { pos, data } => write_at(image, *pos, data),
             UnsyncedOp::Truncate { len } => {
                 image.resize(*len, 0);
             }
@@ -106,30 +128,47 @@ impl FileShadow {
 pub struct CrashSnapshot {
     /// Per-file disk image at the crash point.
     pub files: HashMap<String, Vec<u8>>,
-    /// Unsynced writes to the crash-target file that made it to disk.
+    /// The crash-target file: the one whose fsync was in flight.
+    pub target: String,
+    /// Unsynced writes to the crash-target file that made it to disk whole.
     pub writes_persisted: usize,
+    /// File offset of the unsynced write to the crash-target file that made
+    /// it to disk only up to a sector boundary inside it, if any. At most one
+    /// write is cut.
+    pub cut_at: Option<usize>,
     /// Unsynced writes to the crash-target file that were lost.
     pub writes_dropped: usize,
 }
 
+/// The fsync during which the simulated power loss happens.
+enum CrashPoint {
+    /// The next fsync of this file that has pending (unsynced) writes.
+    NextSyncWithWritesOf(String),
+    /// The fsync with this number, counting every fsync of every file from 1.
+    SyncNumber(usize),
+}
+
 struct UnreliableIoState {
     files: Mutex<HashMap<String, Arc<Mutex<FileShadow>>>>,
-    /// When set, the next fsync of this file (with pending writes) is the
-    /// simulated power-loss point.
-    armed_path: Mutex<Option<String>>,
+    crash_point: Mutex<Option<CrashPoint>>,
+    surviving_writes: Mutex<SurvivingWrites>,
+    syncs: AtomicUsize,
     snapshot: Mutex<Option<CrashSnapshot>>,
     /// When set, the next fsync of this file fails this way.
     failing_sync: Mutex<Option<(String, SyncFailure)>>,
 }
 
 impl UnreliableIoState {
-    /// Builds the post-crash disk image: durable bytes everywhere, plus an
-    /// alternating subset of the unsynced writes to the crash-target file
-    /// (torn writeback), and none of the unsynced writes to any other file.
+    /// Builds the post-crash disk image: durable bytes everywhere, plus the
+    /// unsynced writes to the crash-target file that the chosen
+    /// [`SurvivingWrites`] keeps, and none of the unsynced writes to any
+    /// other file.
     fn build_crash_snapshot(&self, crash_path: &str) -> CrashSnapshot {
+        let surviving = *self.surviving_writes.lock().unwrap();
         let files = self.files.lock().unwrap();
         let mut images = HashMap::new();
         let mut persisted = 0usize;
+        let mut cut_at = None;
         let mut dropped = 0usize;
         for (path, shadow) in files.iter() {
             let shadow = shadow.lock().unwrap();
@@ -137,14 +176,26 @@ impl UnreliableIoState {
             if path == crash_path {
                 let mut write_idx = 0usize;
                 for op in &shadow.unsynced {
-                    if matches!(op, UnsyncedOp::Write { .. }) {
-                        if write_idx % 2 == 0 {
-                            op.apply(&mut image);
-                            persisted += 1;
-                        } else {
-                            dropped += 1;
+                    match op {
+                        UnsyncedOp::Truncate { .. } => {
+                            if matches!(surviving, SurvivingWrites::Prefix(k) if write_idx <= k) {
+                                op.apply(&mut image);
+                            }
                         }
-                        write_idx += 1;
+                        UnsyncedOp::Write { pos, data } => {
+                            match surviving.surviving_len(write_idx, *pos, data.len()) {
+                                0 => dropped += 1,
+                                len if len == data.len() => {
+                                    op.apply(&mut image);
+                                    persisted += 1;
+                                }
+                                len => {
+                                    write_at(&mut image, *pos, &data[..len]);
+                                    cut_at = Some(*pos);
+                                }
+                            }
+                            write_idx += 1;
+                        }
                     }
                 }
             }
@@ -152,10 +203,42 @@ impl UnreliableIoState {
         }
         CrashSnapshot {
             files: images,
+            target: crash_path.to_string(),
             writes_persisted: persisted,
+            cut_at,
             writes_dropped: dropped,
         }
     }
+}
+
+impl SurvivingWrites {
+    /// How many leading bytes of the unsynced write number `write_idx`, of
+    /// `len` bytes at file offset `pos`, reach the disk.
+    fn surviving_len(self, write_idx: usize, pos: usize, len: usize) -> usize {
+        match self {
+            SurvivingWrites::None => 0,
+            SurvivingWrites::EveryOther if write_idx % 2 == 0 => len,
+            SurvivingWrites::EveryOther => 0,
+            SurvivingWrites::Prefix(k) if write_idx < k => len,
+            SurvivingWrites::Prefix(k) if write_idx == k => {
+                let first_boundary = (pos / SECTOR_SIZE + 1) * SECTOR_SIZE;
+                if first_boundary < pos + len {
+                    first_boundary - pos
+                } else {
+                    len
+                }
+            }
+            SurvivingWrites::Prefix(_) => 0,
+        }
+    }
+}
+
+fn write_at(image: &mut Vec<u8>, pos: usize, data: &[u8]) {
+    let end = pos + data.len();
+    if image.len() < end {
+        image.resize(end, 0);
+    }
+    image[pos..end].copy_from_slice(data);
 }
 
 pub struct UnreliableIo {
@@ -175,7 +258,9 @@ impl UnreliableIo {
             inner: Arc::new(turso_core::MemoryIO::new()),
             state: Arc::new(UnreliableIoState {
                 files: Mutex::new(HashMap::new()),
-                armed_path: Mutex::new(None),
+                crash_point: Mutex::new(None),
+                surviving_writes: Mutex::new(SurvivingWrites::EveryOther),
+                syncs: AtomicUsize::new(0),
                 snapshot: Mutex::new(None),
                 failing_sync: Mutex::new(None),
             }),
@@ -193,7 +278,28 @@ impl UnreliableIo {
     /// Arm the power-loss trigger: the next fsync of `path` that has
     /// pending (unsynced) writes captures the crash snapshot.
     pub fn arm_crash_on_sync(&self, path: &str) {
-        *self.state.armed_path.lock().unwrap() = Some(path.to_string());
+        *self.state.crash_point.lock().unwrap() =
+            Some(CrashPoint::NextSyncWithWritesOf(path.to_string()));
+    }
+
+    /// The power loss happens during the `n`th fsync from now, counting from
+    /// 1, whichever file it syncs and whether or not that file has unsynced
+    /// writes.
+    pub fn crash_on_nth_sync(&self, n: usize) {
+        assert!(n >= 1, "fsyncs are counted from 1");
+        *self.state.crash_point.lock().unwrap() =
+            Some(CrashPoint::SyncNumber(self.sync_count() + n));
+    }
+
+    /// Chooses which of the crash-target file's unsynced writes survive the
+    /// power loss. The default is [`SurvivingWrites::EveryOther`].
+    pub fn set_surviving_writes(&self, surviving: SurvivingWrites) {
+        *self.state.surviving_writes.lock().unwrap() = surviving;
+    }
+
+    /// Number of fsyncs issued so far, of every file.
+    pub fn sync_count(&self) -> usize {
+        self.state.syncs.load(Ordering::SeqCst)
     }
 
     /// The next fsync of `path` fails, reported as `failure` says. Its
@@ -410,19 +516,25 @@ impl File for UnreliableFile {
                 }
             };
         }
-        // Simulated power loss: crash while the armed file's fsync is in
-        // flight, i.e. after its writes were submitted but before any of them
-        // were made durable.
-        let crash_here = {
-            let armed = self.state.armed_path.lock().unwrap();
-            armed.as_deref() == Some(self.path.as_str())
-                && !self.shadow.lock().unwrap().unsynced.is_empty()
-        };
+        // Simulated power loss: crash while this fsync is in flight, i.e.
+        // after the file's writes were submitted but before any of them were
+        // made durable.
+        let sync_number = self.state.syncs.fetch_add(1, Ordering::SeqCst) + 1;
+        let crash_here = self
+            .state
+            .crash_point
+            .lock()
+            .unwrap()
+            .take_if(|crash_point| match crash_point {
+                CrashPoint::NextSyncWithWritesOf(path) => {
+                    *path == self.path && !self.shadow.lock().unwrap().unsynced.is_empty()
+                }
+                CrashPoint::SyncNumber(n) => *n == sync_number,
+            })
+            .is_some();
         if crash_here {
-            let mut snapshot = self.state.snapshot.lock().unwrap();
-            if snapshot.is_none() {
-                *snapshot = Some(self.state.build_crash_snapshot(&self.path));
-            }
+            *self.state.snapshot.lock().unwrap() =
+                Some(self.state.build_crash_snapshot(&self.path));
         }
         {
             let mut shadow = self.shadow.lock().unwrap();
