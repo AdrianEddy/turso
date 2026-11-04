@@ -27,6 +27,10 @@
 //! file's bytes to disk and open with the regular platform IO.
 //! [`UnreliableIo::crash_now_and_recover`] does this for the strictest outcome.
 //!
+//! [`UnreliableIo::fail_next_sync`] makes an fsync fail, as a disk that
+//! cannot write back the dirty pages makes it, reported either way an IO
+//! backend can report it (see [`SyncFailure`]).
+//!
 //! Other kinds of storage misbehavior tests need — injected write or fsync
 //! errors, reordered writeback — belong in this module too.
 
@@ -34,10 +38,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::{
-    io::FileSyncType, Buffer, Clock, Completion, ConnectOpts, Connection, Database, File,
-    MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
+    io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
+    Database, File, LimboError, MonotonicInstant, OpenFlags, PlatformIO, SessionRole,
+    WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
+
+/// How a failed fsync reaches the caller.
+#[derive(Clone, Copy, Debug)]
+pub enum SyncFailure {
+    /// `File::sync` returns the error, as `UnixIO` and `WindowsIO` do.
+    Returned,
+    /// `File::sync` accepts the fsync and its completion fails, as `UringIO`
+    /// reports a failed fsync.
+    Completed,
+}
 
 /// A single not-yet-durable file mutation.
 enum UnsyncedOp {
@@ -94,6 +109,8 @@ struct UnreliableIoState {
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
+    /// When set, the next fsync of this file fails this way.
+    failing_sync: Mutex<Option<(String, SyncFailure)>>,
 }
 
 impl UnreliableIoState {
@@ -151,6 +168,7 @@ impl UnreliableIo {
                 files: Mutex::new(HashMap::new()),
                 armed_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
+                failing_sync: Mutex::new(None),
             }),
         }
     }
@@ -167,6 +185,12 @@ impl UnreliableIo {
     /// pending (unsynced) writes captures the crash snapshot.
     pub fn arm_crash_on_sync(&self, path: &str) {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// The next fsync of `path` fails, reported as `failure` says. Its
+    /// unsynced writes stay unsynced.
+    pub fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
+        *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
     }
 
     pub fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
@@ -349,6 +373,22 @@ impl File for UnreliableFile {
     }
 
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        let failure = self
+            .state
+            .failing_sync
+            .lock()
+            .unwrap()
+            .take_if(|(path, _)| *path == self.path);
+        if let Some((_, failure)) = failure {
+            let err = CompletionError::IOError(std::io::ErrorKind::Other, "sync");
+            return match failure {
+                SyncFailure::Returned => Err(LimboError::CompletionError(err)),
+                SyncFailure::Completed => {
+                    c.error(err);
+                    Ok(c)
+                }
+            };
+        }
         // Simulated power loss: crash while the armed file's fsync is in
         // flight, i.e. after its writes were submitted but before any of them
         // were made durable.
