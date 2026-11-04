@@ -705,7 +705,9 @@ fn test_wal_state_checkpoint_seq(db: TempDatabase) {
         state,
         WalState {
             checkpoint_seq_no: 2,
-            max_frame: 1
+            max_frame: 1,
+            wal_max_frame: 1,
+            backfilled: 0,
         }
     );
 }
@@ -749,10 +751,77 @@ fn test_wal_checkpoint_no_work(db: TempDatabase) {
         state,
         WalState {
             checkpoint_seq_no: 0,
-            max_frame: 5
+            max_frame: 5,
+            wal_max_frame: 5,
+            backfilled: 2,
         }
     );
     reader.execute("SELECT * FROM test").unwrap();
+}
+
+// TODO: mvcc
+#[turso_macros::test()]
+fn test_wal_state_shared_fields_follow_other_connections(db: TempDatabase) {
+    let a = db.connect_limbo();
+    let b = db.connect_limbo();
+
+    a.execute("create table test(id integer primary key, value text)")
+        .unwrap();
+    a.execute("insert into test values (1, 'hello')").unwrap();
+    let a_own = a.wal_state().unwrap();
+    assert_eq!(a_own.wal_max_frame, a_own.max_frame);
+    assert_eq!(a_own.backfilled, 0);
+
+    // A stays idle while B commits and then checkpoints everything: A's own
+    // position stays where its last transaction left it, while the shared
+    // fields follow the WAL.
+    for i in 2..5 {
+        b.execute(format!("insert into test values ({i}, 'turso')"))
+            .unwrap();
+    }
+    let b_frames = b.wal_state().unwrap().wal_max_frame;
+    assert!(b_frames > a_own.max_frame);
+    assert_eq!(
+        a.wal_state().unwrap(),
+        WalState {
+            checkpoint_seq_no: a_own.checkpoint_seq_no,
+            max_frame: a_own.max_frame,
+            wal_max_frame: b_frames,
+            backfilled: 0,
+        }
+    );
+
+    b.checkpoint(CheckpointMode::Passive {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    assert_eq!(
+        a.wal_state().unwrap(),
+        WalState {
+            checkpoint_seq_no: a_own.checkpoint_seq_no,
+            max_frame: a_own.max_frame,
+            wal_max_frame: b_frames,
+            backfilled: b_frames,
+        }
+    );
+
+    // B's TRUNCATE restarts the WAL: A sees the new generation, empty, while
+    // its own position still belongs to the old one.
+    b.checkpoint(CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    let b_seq = b.wal_state().unwrap().checkpoint_seq_no;
+    assert_ne!(b_seq, a_own.checkpoint_seq_no);
+    assert_eq!(
+        a.wal_state().unwrap(),
+        WalState {
+            checkpoint_seq_no: b_seq,
+            max_frame: a_own.max_frame,
+            wal_max_frame: 0,
+            backfilled: 0,
+        }
+    );
 }
 
 // TODO: mvcc

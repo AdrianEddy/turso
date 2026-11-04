@@ -4219,10 +4219,30 @@ pub struct WalFrameInfo {
     pub db_size: u32,
 }
 
+/// A connection's view of the WAL.
+///
+/// `checkpoint_seq_no`, `wal_max_frame` and `backfilled` are the WAL's shared
+/// state, the same for every connection, and come from one snapshot of it: they
+/// belong to the same WAL generation and `backfilled <= wal_max_frame` always
+/// holds. `wal_max_frame - backfilled` is how many frames the next checkpoint
+/// has to copy into the database file.
 #[derive(Debug, PartialEq)]
 pub struct WalState {
+    /// The WAL header's checkpoint sequence number, which goes up each time the
+    /// WAL restarts from frame 1.
     pub checkpoint_seq_no: u32,
+    /// The newest frame this connection saw, as of its last transaction. It
+    /// doesn't follow other connections' commits and checkpoints until this
+    /// connection starts its next transaction, so it can lag `wal_max_frame`,
+    /// be below `backfilled`, or belong to a WAL generation before
+    /// `checkpoint_seq_no`.
     pub max_frame: u64,
+    /// The newest committed frame in the WAL, which is how many frames the WAL
+    /// holds now.
+    pub wal_max_frame: u64,
+    /// How many frames of the WAL checkpoints have copied into the database
+    /// file (SQLite's nBackfill).
+    pub backfilled: u64,
 }
 
 impl WalFrameInfo {

@@ -43,7 +43,7 @@ use crate::storage::sqlite3_ondisk::{
     prepare_wal_frame_with_page, recompute_wal_frame_checksum, write_pages_vectored, PageSize,
     WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
 };
-use crate::types::{IOCompletions, IOResult};
+use crate::types::{IOCompletions, IOResult, WalState};
 use crate::util::IOExt as _;
 use crate::{
     bail_corrupt_error, io_yield_one, Buffer, Completion, CompletionError, IOContext, LimboError,
@@ -805,6 +805,9 @@ pub trait Wal: Debug + Send + Sync {
     /// file, so a version materialized there is reachable by EVERY snapshot (including a db-file
     /// reader pinned at the boundary). Used as the passive-checkpoint version-store GC floor.
     fn backfill_frame(&self) -> u64;
+    /// The shared checkpoint sequence number, frame count and backfill count, read from one
+    /// snapshot so they are consistent with each other, and this connection's own `max_frame`.
+    fn wal_state(&self) -> WalState;
     fn rollback(&self, rollback_to: Option<RollbackTo>);
     fn abort_checkpoint(&self);
     fn get_last_checksum(&self) -> (u32, u32);
@@ -4356,6 +4359,16 @@ impl Wal for WalFile {
 
     fn backfill_frame(&self) -> u64 {
         self.load_coordination_snapshot().nbackfills
+    }
+
+    fn wal_state(&self) -> WalState {
+        let shared = self.load_coordination_snapshot();
+        WalState {
+            checkpoint_seq_no: shared.checkpoint_seq,
+            max_frame: self.max_frame.load(Ordering::Acquire),
+            wal_max_frame: shared.max_frame,
+            backfilled: shared.nbackfills,
+        }
     }
 
     fn get_last_checksum(&self) -> (u32, u32) {

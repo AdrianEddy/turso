@@ -4096,10 +4096,7 @@ impl Pager {
                 "wal_state() called on database without WAL".to_string(),
             ));
         };
-        Ok(WalState {
-            checkpoint_seq_no: wal.get_checkpoint_seq(),
-            max_frame: wal.get_max_frame(),
-        })
+        Ok(wal.wal_state())
     }
 
     /// Flush all dirty pages to disk (async/re-entrant).
