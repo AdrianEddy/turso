@@ -2,6 +2,7 @@ mod autovacuum;
 mod btree;
 #[cfg(feature = "checksum")]
 mod checksum;
+mod encryption_crash;
 mod header_version;
 mod pager;
 #[cfg(not(feature = "checksum"))]
