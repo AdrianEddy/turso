@@ -3,18 +3,22 @@ use crate::error::{io_error, CompletionError, LimboError};
 use crate::io::clock::{Clock, DefaultClock, MonotonicInstant, WallClockInstant};
 use crate::io::common;
 use crate::io::FileSyncType;
+#[cfg(test)]
+use crate::sync::atomic::{AtomicU32, Ordering};
+use crate::sync::Mutex;
 use crate::Result;
 use rustix::{
     fd::{AsFd, AsRawFd},
     fs::{self, FlockOperation},
 };
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::ptr::NonNull;
 
 use std::{io::ErrorKind, sync::Arc};
 #[cfg(feature = "fs")]
 use tracing::debug;
-use tracing::{instrument, trace, Level};
+use tracing::{instrument, trace, warn, Level};
 
 // Darwin fails pwrite() and pwritev() calls with buffer size larger than INT_MAX so let's treat
 // that as maximum buffer size.
@@ -67,9 +71,10 @@ fn open_unix_file(path: &str, flags: OpenFlags) -> Result<Arc<UnixFile>> {
     let mut file = std::fs::File::options();
     file.read(true);
 
+    let create = !flags.contains(OpenFlags::ReadOnly) && flags.contains(OpenFlags::Create);
     if !flags.contains(OpenFlags::ReadOnly) {
         file.write(true);
-        file.create(flags.contains(OpenFlags::Create));
+        file.create(create);
     }
 
     let file = file.open(path).map_err(|e| io_error(e, "open"))?;
@@ -78,6 +83,9 @@ fn open_unix_file(path: &str, flags: OpenFlags) -> Result<Arc<UnixFile>> {
     let unix_file = Arc::new(UnixFile {
         file,
         path: path.to_string(),
+        dir_to_sync: Mutex::new(create.then(|| std::fs::File::open(parent_dir(path)))),
+        #[cfg(test)]
+        dir_syncs: AtomicU32::new(0),
     });
     if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
         && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
@@ -87,9 +95,28 @@ fn open_unix_file(path: &str, flags: OpenFlags) -> Result<Arc<UnixFile>> {
     Ok(unix_file)
 }
 
+/// The directory that holds `path`: its parent, or the current directory for
+/// a bare file name.
+fn parent_dir(path: &str) -> &Path {
+    match Path::new(path).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 pub struct UnixFile {
     file: std::fs::File,
     path: String,
+    /// For a file opened with `OpenFlags::Create`, its directory, or the error
+    /// from opening it. As with SQLite's `UNIXFILE_DIRSYNC`, the file's first
+    /// successful sync also syncs this directory and closes it, so that the
+    /// entry of a file this open may have created is durable. The directory is
+    /// opened together with the file, so a later change of the current
+    /// directory or a rename can't make the sync miss it.
+    dir_to_sync: Mutex<Option<std::io::Result<std::fs::File>>>,
+    /// Successful directory syncs, for the tests.
+    #[cfg(test)]
+    dir_syncs: AtomicU32,
 }
 
 pub(crate) struct UnixSharedWalMapping {
@@ -502,6 +529,24 @@ impl File for UnixFile {
             #[cfg(not(target_vendor = "apple"))]
             trace!("fsync");
 
+            // The lock is held across the directory's sync, so that a
+            // concurrent sync of this file doesn't complete before it, and
+            // released before the completion runs. As in SQLite, a directory
+            // that can't be opened or synced doesn't fail the sync: some
+            // systems can't sync a directory, and the file's own sync has
+            // succeeded.
+            {
+                let mut dir_to_sync = self.dir_to_sync.lock();
+                if let Some(dir) = dir_to_sync.take() {
+                    match dir.and_then(|dir| fs::fsync(&dir).map_err(std::io::Error::from)) {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            self.dir_syncs.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => warn!("could not sync the directory of {}: {e}", self.path),
+                    }
+                }
+            }
             c.complete(0);
             Ok(c)
         }
@@ -608,10 +653,49 @@ impl Drop for UnixFile {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn test_multiple_processes_cannot_open_file() {
         common::tests::test_multiple_processes_cannot_open_file(UnixIO::new);
+    }
+
+    #[test]
+    fn first_sync_after_open_with_create_syncs_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let path = path.to_str().unwrap();
+        let sync = |file: &UnixFile| {
+            let c = file
+                .sync(Completion::new_sync(|_| {}), FileSyncType::Fsync)
+                .unwrap();
+            assert!(c.succeeded());
+        };
+
+        let created = open_unix_file(path, OpenFlags::Create).unwrap();
+        {
+            let dir_to_sync = created.dir_to_sync.lock();
+            let held = dir_to_sync.as_ref().unwrap().as_ref().unwrap();
+            let held = held.metadata().unwrap();
+            let expected = std::fs::metadata(dir.path()).unwrap();
+            assert_eq!((held.dev(), held.ino()), (expected.dev(), expected.ino()));
+        }
+        sync(&created);
+        assert_eq!(created.dir_syncs.load(Ordering::Relaxed), 1);
+        sync(&created);
+        assert_eq!(created.dir_syncs.load(Ordering::Relaxed), 1);
+        drop(created);
+
+        let opened = open_unix_file(path, OpenFlags::None).unwrap();
+        sync(&opened);
+        assert_eq!(opened.dir_syncs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parent_dir_is_the_directory_that_holds_the_file() {
+        assert_eq!(parent_dir("test.db"), Path::new("."));
+        assert_eq!(parent_dir("sub/test.db"), Path::new("sub"));
+        assert_eq!(parent_dir("/a/b.db"), Path::new("/a"));
     }
 
     #[test]
