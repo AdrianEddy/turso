@@ -3050,3 +3050,33 @@ async fn test_datatype_mismatch_is_mismatch_error() {
         other => panic!("expected a datatype mismatch error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn test_wal_state_counts_frames_and_backfilled_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal-state.db");
+    let db = Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE t1(a)", ()).await.unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1)", ()).await.unwrap();
+
+    let before = conn.wal_state().unwrap();
+    assert!(before.wal_max_frame > 0, "{before:?}");
+    assert_eq!(before.max_frame, before.wal_max_frame);
+    assert_eq!(before.backfilled, 0);
+
+    let mut rows = conn
+        .query("PRAGMA wal_checkpoint(PASSIVE)", ())
+        .await
+        .unwrap();
+    let busy = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+    assert_eq!(busy, 0);
+    drop(rows);
+
+    let after = conn.wal_state().unwrap();
+    assert_eq!(after.wal_max_frame, before.wal_max_frame);
+    assert_eq!(after.backfilled, before.wal_max_frame);
+}

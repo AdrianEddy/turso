@@ -73,6 +73,7 @@ pub use turso_ext::{
     StepFunction, Value as ExtensionValue, ValueDestructor,
 };
 pub type EncryptionOpts = turso_core::EncryptionOpts;
+pub type WalState = turso_core::types::WalState;
 pub type Value = turso_core::Value;
 pub type ValueRef<'a> = turso_core::types::ValueRef<'a>;
 pub type Text = turso_core::types::Text;
@@ -1438,6 +1439,12 @@ impl TursoConnection {
         }
         self.connection.close()?;
         Ok(())
+    }
+
+    /// The size of the WAL and how much of it checkpoints have copied into the
+    /// database file
+    pub fn wal_state(&self) -> Result<WalState, TursoError> {
+        Ok(self.connection.wal_state()?)
     }
 
     /// low-level method used only by the Rust SDK

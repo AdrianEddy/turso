@@ -471,6 +471,23 @@ impl Connection {
         conn.last_insert_rowid()
     }
 
+    /// The size of the WAL and how many of its frames checkpoints have copied
+    /// into the database file, for deciding when to run
+    /// `PRAGMA wal_checkpoint` without running one to find out.
+    ///
+    /// `wal_max_frame - backfilled` is how many frames the next checkpoint has
+    /// to copy. Both are shared by every connection and read together, so they
+    /// are consistent with each other. `max_frame` is this connection's own
+    /// position as of its last transaction and can lag other connections'
+    /// commits and checkpoints.
+    ///
+    /// The serverless driver (`turso_serverless`) has no counterpart: its WAL
+    /// is on the server.
+    pub fn wal_state(&self) -> Result<crate::WalState> {
+        let conn = self.get_inner_connection()?;
+        Ok(conn.wal_state()?)
+    }
+
     /// Flush dirty pages to disk.
     /// This will write the dirty pages to the WAL.
     pub fn cacheflush(&self) -> Result<()> {

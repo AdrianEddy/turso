@@ -167,6 +167,7 @@ pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type EncryptionOpts = turso_sdk_kit::rsapi::EncryptionOpts;
+pub type WalState = turso_sdk_kit::rsapi::WalState;
 
 /// A builder for `Database`.
 pub struct Builder {
