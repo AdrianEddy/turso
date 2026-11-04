@@ -48,28 +48,7 @@ impl IO for UnixIO {
     }
 
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn File>> {
-        trace!("open_file(path = {})", path);
-        let mut file = std::fs::File::options();
-        file.read(true);
-
-        if !flags.contains(OpenFlags::ReadOnly) {
-            file.write(true);
-            file.create(flags.contains(OpenFlags::Create));
-        }
-
-        let file = file.open(path).map_err(|e| io_error(e, "open"))?;
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        let unix_file = Arc::new(UnixFile {
-            file,
-            path: path.to_string(),
-        });
-        if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
-            && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
-        {
-            unix_file.lock_file(true)?;
-        }
-        Ok(unix_file)
+        Ok(open_unix_file(path, flags)?)
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {
@@ -81,6 +60,31 @@ impl IO for UnixIO {
     fn step(&self) -> Result<()> {
         Ok(())
     }
+}
+
+fn open_unix_file(path: &str, flags: OpenFlags) -> Result<Arc<UnixFile>> {
+    trace!("open_file(path = {})", path);
+    let mut file = std::fs::File::options();
+    file.read(true);
+
+    if !flags.contains(OpenFlags::ReadOnly) {
+        file.write(true);
+        file.create(flags.contains(OpenFlags::Create));
+    }
+
+    let file = file.open(path).map_err(|e| io_error(e, "open"))?;
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    let unix_file = Arc::new(UnixFile {
+        file,
+        path: path.to_string(),
+    });
+    if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
+        && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
+    {
+        unix_file.lock_file(true)?;
+    }
+    Ok(unix_file)
 }
 
 pub struct UnixFile {
