@@ -2899,8 +2899,8 @@ pub struct WalFile {
     io_ctx: RwLock<IOContext>,
 
     /// The WAL file is dirty: frames were appended that no successful fsync
-    /// has covered yet. Set whenever a frame is recorded via
-    /// `complete_append_frame`, cleared when a WAL fsync completes
+    /// has covered yet. Set when frames are prepared or appended (commits,
+    /// cache spills, raw frame inserts), cleared when a WAL fsync completes
     /// successfully. A dirty WAL owes an fsync before a commit may be
     /// reported durable under synchronous=FULL.
     /// Shared with the fsync completion callback, hence the Arc.
@@ -4205,6 +4205,7 @@ impl Wal for WalFile {
         let c = Completion::new_write(|_| {});
         let c = file.pwrite(offset, frame_bytes, c)?;
         self.io.wait_for_completion(c)?;
+        self.dirty.store(true, Ordering::Release);
         self.complete_append_frame(page_id, frame_id, checksums);
         if db_size > 0 {
             self.finish_append_frames_commit()?;
@@ -4620,7 +4621,8 @@ impl Wal for WalFile {
         Ok(c)
     }
 
-    /// Prepares a batch of dirty pages as WAL frames without modifying WAL state.
+    /// Prepares a batch of dirty pages as WAL frames without modifying WAL state,
+    /// apart from the conservative `dirty` flag.
     ///
     /// This is the first phase of a three-phase commit protocol:
     /// 1. prepare (`prepare_frames`) - serialize frames, compute checksums
@@ -4746,6 +4748,9 @@ impl Wal for WalFile {
             next_frame_id += 1;
         }
         let offset = self.frame_offset(first_frame_id);
+        // The caller writes these frames next, so from here the WAL owes an
+        // fsync; only a successful WAL fsync clears the flag.
+        self.dirty.store(true, Ordering::Release);
         Ok(PreparedFrames {
             offset,
             bufs,
@@ -5060,7 +5065,6 @@ impl WalFile {
     }
 
     fn complete_append_frame(&self, page_id: u64, frame_id: u64, checksums: (u32, u32)) {
-        self.dirty.store(true, Ordering::Release);
         self.set_last_checksum(checksums);
         self.max_frame.store(frame_id, Ordering::Release);
         self.coordination.cache_frame(page_id, frame_id);

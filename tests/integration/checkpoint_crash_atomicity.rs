@@ -16,6 +16,11 @@
 //! database, or right after a WAL-resetting checkpoint) was acknowledged
 //! without any fsync covering its frames.
 //!
+//! The other side of that commit fsync: a commit that wrote nothing has
+//! nothing to make durable, so it must not fsync the WAL. The exception is
+//! frames that no fsync has covered yet (from NORMAL or OFF commits, raw
+//! frame inserts, cache spills): it still fsyncs those, once.
+//!
 //! The crash model is the shared [`crate::unreliable_io::UnreliableIo`]: every
 //! write is volatile until the file it targets is fsynced; at the simulated
 //! power-loss point the durable image plus an arbitrary (alternating) subset
@@ -28,7 +33,7 @@ use std::sync::Arc;
 use turso_core::{ConnectOpts, Database, DatabaseOpts, OpenFlags};
 use turso_sqlite::SqliteDialect;
 
-use crate::unreliable_io::UnreliableIo;
+use crate::unreliable_io::{FileIoCounts, UnreliableIo};
 use turso_core::SessionRole;
 
 fn query_rows(conn: &Arc<turso_core::Connection>, sql: &str) -> anyhow::Result<Vec<String>> {
@@ -411,5 +416,70 @@ fn first_full_commit_on_fresh_database_fsyncs_the_wal() -> anyhow::Result<()> {
         "the first synchronous=FULL commit of a fresh database returned \
          with unsynced WAL frames"
     );
+    Ok(())
+}
+
+/// Under synchronous=FULL a COMMIT that wrote nothing must leave the WAL
+/// alone right after a commit that wrote: that commit already fsynced its
+/// frames.
+#[test]
+fn full_commit_that_wrote_nothing_after_a_write_does_no_wal_io() -> anyhow::Result<()> {
+    let db_path_sim = "full-commit-wrote-nothing-after-a-write.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path_sim,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+    conn.execute("CREATE TABLE t1(a)")?;
+    conn.execute("INSERT INTO t1 VALUES (1)")?;
+
+    let wal_path = format!("{db_path_sim}-wal");
+    let before = io.io_counts(&wal_path);
+    conn.execute("BEGIN IMMEDIATE")?;
+    conn.execute("COMMIT")?;
+    assert_eq!(io.io_counts(&wal_path), before);
+    Ok(())
+}
+
+/// A COMMIT that wrote nothing still owes an fsync for frames that no fsync
+/// has covered yet: here those of a synchronous=NORMAL commit. It does
+/// exactly that fsync and writes nothing.
+#[test]
+fn full_commit_that_wrote_nothing_fsyncs_frames_of_a_normal_commit() -> anyhow::Result<()> {
+    let db_path_sim = "full-commit-wrote-nothing-after-normal.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path_sim,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("CREATE TABLE t1(a)")?;
+    conn.execute("PRAGMA synchronous=NORMAL")?;
+    conn.execute("INSERT INTO t1 VALUES (1)")?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+
+    let wal_path = format!("{db_path_sim}-wal");
+    assert!(io.has_unsynced_writes(&wal_path));
+    let before = io.io_counts(&wal_path);
+    conn.execute("BEGIN IMMEDIATE")?;
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        io.io_counts(&wal_path),
+        FileIoCounts {
+            writes: before.writes,
+            syncs: before.syncs + 1,
+        }
+    );
+    assert!(!io.has_unsynced_writes(&wal_path));
     Ok(())
 }
