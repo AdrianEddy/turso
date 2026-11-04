@@ -33,7 +33,7 @@ use crate::storage::btree::{
 use crate::storage::database::DatabaseFile;
 use crate::storage::encryption::CipherMode;
 use crate::storage::journal_mode;
-use crate::storage::page_cache::PageCache;
+use crate::storage::page_cache::{CacheError, PageCache};
 use crate::storage::pager::{
     default_page1, CreateBTreeFlags, PageRef, SavepointResult, SharedPagerState,
 };
@@ -678,6 +678,20 @@ pub fn op_checkpoint(
             tracing::debug!("PRAGMA wal_checkpoint failed: {err:?}");
             pager.clear_checkpoint_state();
             state.explicit_checkpoint_guard = None;
+            // Like SQLite's OP_Checkpoint, the row reports only contention:
+            // another connection holds a lock or a snapshot the checkpoint
+            // needs, or a statement holds a page the checkpoint must replace
+            // in the page cache (a statement that ran to its end keeps the
+            // pages it read until it is reset). Any other failure, such as an
+            // I/O error, fails the statement.
+            if !matches!(
+                *err,
+                LimboError::Busy
+                    | LimboError::BusySnapshot
+                    | LimboError::CacheError(CacheError::Pinned { .. } | CacheError::Locked { .. })
+            ) {
+                return Err(err);
+            }
             state.registers.set_int(*dest, 1);
             state.pc += 1;
             Ok(InsnFunctionStepResult::Step)

@@ -1,8 +1,14 @@
 use crate::common::{compute_dbhash, do_flush, maybe_setup_tracing, TempDatabase};
+use crate::unreliable_io::{SyncFailure, UnreliableIo};
 use asserting::prelude::*;
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use turso_core::{ConnectOpts, Connection, LimboError, Result, SessionRole};
+use turso_core::{
+    CompletionError, ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags,
+    Result, SessionRole, Value,
+};
+use turso_sqlite::SqliteDialect;
 
 #[allow(clippy::arc_with_non_send_sync)]
 #[turso_macros::test]
@@ -84,6 +90,119 @@ fn test_truncate_checkpoint_not_busy_after_rollback(tmp_db: TempDatabase) -> Res
     let checkpoint = execute_and_get_ints(&conn, "PRAGMA wal_checkpoint(TRUNCATE);")?;
     // A truncate checkpoint must not come back busy after a rollback.
     assert_that!(checkpoint).is_equal_to(vec![0, 0, 0]);
+    Ok(())
+}
+
+/// Opens `path` on `io` with one committed row in the WAL.
+fn open_with_a_wal_commit(io: &Arc<UnreliableIo>, path: &str) -> Result<Arc<Connection>> {
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        path,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("CREATE TABLE t1(a)")?;
+    conn.execute("INSERT INTO t1 VALUES (1)")?;
+    Ok(conn)
+}
+
+/// Runs a TRUNCATE checkpoint whose fsync of the database file fails, and
+/// checks that the statement fails with that I/O error.
+fn checkpoint_with_failing_fsync(
+    io: &UnreliableIo,
+    conn: &Arc<Connection>,
+    path: &str,
+    failure: SyncFailure,
+) {
+    io.fail_next_sync(path, failure);
+    let err = execute_and_get_strings(conn, "PRAGMA wal_checkpoint(TRUNCATE)").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LimboError::CompletionError(CompletionError::IOError(ErrorKind::Other, "sync"))
+        ),
+        "{failure:?}: the checkpoint must fail with the fsync's error, got {err:?}"
+    );
+}
+
+/// A checkpoint whose fsync fails must fail the statement with the I/O
+/// error, as in SQLite, whether the IO returns the error or fails the
+/// fsync's completion. The busy row would tell the caller that another
+/// connection held the checkpoint up, and the caller would go on as if the
+/// database file held what the checkpoint wrote.
+#[test]
+fn test_checkpoint_fsync_error_fails_the_statement() -> Result<()> {
+    for failure in [SyncFailure::Returned, SyncFailure::Completed] {
+        let path = format!("checkpoint-fsync-error-{failure:?}.db");
+        let io = Arc::new(UnreliableIo::new());
+        let conn = open_with_a_wal_commit(&io, &path)?;
+
+        checkpoint_with_failing_fsync(&io, &conn, &path, failure);
+
+        let retried = execute_and_get_ints(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert_that!(retried).is_equal_to(vec![0, 0, 0]);
+        assert_that!(execute_and_get_ints(&conn, "SELECT a FROM t1")?).is_equal_to(vec![1]);
+    }
+    Ok(())
+}
+
+/// Right after BEGIN, a checkpoint that fails with an I/O error rolls the
+/// transaction back, as SQLite does on SQLITE_IOERR, however the IO reports
+/// the error.
+#[test]
+fn test_checkpoint_fsync_error_rolls_back_the_transaction() -> Result<()> {
+    for failure in [SyncFailure::Returned, SyncFailure::Completed] {
+        let path = format!("checkpoint-fsync-error-in-transaction-{failure:?}.db");
+        let io = Arc::new(UnreliableIo::new());
+        let conn = open_with_a_wal_commit(&io, &path)?;
+
+        conn.execute("BEGIN")?;
+        checkpoint_with_failing_fsync(&io, &conn, &path, failure);
+        assert!(
+            conn.get_auto_commit(),
+            "{failure:?}: the I/O error must roll the transaction back"
+        );
+    }
+    Ok(())
+}
+
+/// A statement that ran to its end keeps the pages it read until it is reset
+/// or dropped, page 1 among them here. A TRUNCATE checkpoint must replace
+/// page 1 in the page cache, so it can't finish while a statement holds it:
+/// that is contention, which the row reports, as it does for a reader's
+/// snapshot, and not a failure of the statement. Once the statements are
+/// gone, the checkpoint completes.
+#[test]
+fn test_checkpoint_with_a_page_held_by_a_statement_is_busy() -> Result<()> {
+    let db = Database::open_file_with_flags(
+        Arc::new(UnreliableIo::new()),
+        "checkpoint-page-held-by-a-statement.db",
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let mut create = conn.prepare("CREATE TABLE t1(a)")?;
+    create.run_ignore_rows()?;
+    let mut insert = conn.prepare("INSERT INTO t1 VALUES (1)")?;
+    insert.run_ignore_rows()?;
+
+    let busy = conn
+        .prepare("PRAGMA wal_checkpoint(TRUNCATE)")?
+        .run_collect_rows()?;
+    assert_eq!(
+        busy,
+        vec![vec![Value::from_i64(1), Value::Null, Value::Null]]
+    );
+
+    drop((create, insert));
+    let done = execute_and_get_ints(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+    assert_that!(done).is_equal_to(vec![0, 0, 0]);
+    assert_that!(execute_and_get_ints(&conn, "SELECT a FROM t1")?).is_equal_to(vec![1]);
     Ok(())
 }
 

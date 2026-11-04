@@ -2997,7 +2997,12 @@ impl Program {
             return Some(ProgramStep::IO);
         }
         if let Some(err) = io.get_error() {
-            if pager.is_checkpointing() {
+            // An explicit PRAGMA wal_checkpoint holds its guard while it waits
+            // on checkpoint IO. It returns the IO error itself, as it does for
+            // an error the IO returns directly and as its MVCC branch does, so
+            // it takes the generic path below: abort() drops the guard, which
+            // cleans up the checkpoint.
+            if pager.is_checkpointing() && state.explicit_checkpoint_guard.is_none() {
                 // Wrap IO errors that occurred during checkpointing in CheckpointFailed error,
                 // so that abort() knows not to try to rollback the transaction, because the transaction
                 // is already durable in the WAL and hence committed.

@@ -1907,7 +1907,10 @@ fn pragma_checkpoint_codec_error_releases_checkpoint_lock() {
     assert!(first.get_pager().wal().is_some());
     fail_wal_page2_decode.store(true, Ordering::Relaxed);
     let first_error = passive_checkpoint_busy(&first).unwrap_err();
-    assert!(matches!(first_error, LimboError::CheckpointFailed(_)));
+    assert!(matches!(
+        first_error,
+        LimboError::CompletionError(CompletionError::PageCodecError { .. })
+    ));
     assert!(!fail_wal_page2_decode.load(Ordering::Relaxed));
 
     let second = db
