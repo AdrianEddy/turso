@@ -4,6 +4,7 @@
 //! - Cold query (first query after index creation, no cached directory)
 //! - Warm query (repeated queries with cached directory)
 //! - Alternating warm queries across a connection pool
+//! - The newest matches first (`ORDER BY id DESC LIMIT`)
 //! - Insert + query lifecycle (write, commit, query)
 //! - Querying after many small commits (segment maintenance)
 //! - Sustained single-row commit throughput, including foreground merges
@@ -92,6 +93,14 @@ fn run_and_count_rows(
 
 /// Setup a database with an FTS-indexed table populated with `row_count` rows.
 fn setup_fts_db(temp_dir: &TempDir, row_count: usize) -> Arc<Database> {
+    setup_fts_db_with_layout(temp_dir, row_count, true)
+}
+
+/// Setup a database with an FTS-indexed table populated with `row_count` rows,
+/// inserted 500 per statement. With `optimize`, the index is one optimized
+/// segment. Without it, the index keeps the segments that the inserts wrote and
+/// the write path merged at the default `fts_merge_threshold`.
+fn setup_fts_db_with_layout(temp_dir: &TempDir, row_count: usize, optimize: bool) -> Arc<Database> {
     let db_path = temp_dir.path().join("fts_bench.db");
     #[allow(clippy::arc_with_non_send_sync)]
     let io = Arc::new(PlatformIO::new().unwrap());
@@ -108,7 +117,9 @@ fn setup_fts_db(temp_dir: &TempDir, row_count: usize) -> Arc<Database> {
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
-    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    if optimize {
+        conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    }
 
     // Create table and FTS index
     conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
@@ -149,7 +160,7 @@ fn setup_fts_db(temp_dir: &TempDir, row_count: usize) -> Arc<Database> {
         conn.execute(&sql).unwrap();
     }
 
-    if row_count > 0 {
+    if optimize && row_count > 0 {
         conn.execute("OPTIMIZE INDEX docs_fts").unwrap();
     }
 
@@ -368,6 +379,49 @@ fn bench_fts_query_selectivity(criterion: &mut Criterion) {
                 total
             });
         });
+    }
+
+    group.finish();
+}
+
+/// Benchmark: the newest 50 matches of a common term.
+///
+/// `ORDER BY id DESC LIMIT 50` over "database", which is in one row of seven.
+/// The index is either one optimized segment or the segments that the inserts
+/// wrote and the write path merged.
+#[turso_macros::codspeed_criterion_benchmark]
+fn bench_fts_newest_first(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("FTS Newest First");
+    let sql = "SELECT id FROM docs WHERE (title, body) MATCH 'database' ORDER BY id DESC LIMIT 50";
+
+    for row_count in [10_000, 100_000] {
+        for (layout, optimize) in [("one_segment", true), ("write_path_segments", false)] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let db = setup_fts_db_with_layout(&temp_dir, row_count, optimize);
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+
+            // Warm up: the first query loads the segments
+            let mut stmt = conn.query(sql).unwrap().unwrap();
+            assert_eq!(run_and_count_rows(&mut stmt, &db).unwrap(), 50);
+
+            group.bench_function(
+                BenchmarkId::new("newest_50", format!("{row_count}_rows_{layout}")),
+                |b| {
+                    iter_custom_or_iter!(b, |iters| {
+                        let mut total = std::time::Duration::ZERO;
+                        for _ in 0..iters {
+                            let start = std::time::Instant::now();
+                            let mut stmt = conn.query(sql).unwrap().unwrap();
+                            let _rows = run_and_count_rows(&mut stmt, &db).unwrap();
+                            total += start.elapsed();
+                        }
+                        total
+                    });
+                },
+            );
+        }
     }
 
     group.finish();
@@ -878,7 +932,7 @@ fn check_fts_searcher_cache_query(conn: &Arc<turso_core::Connection>, db: &Arc<D
 criterion_group! {
     name = fts_benches;
     config = Criterion::default().sample_size(50);
-    targets = bench_fts_cold_query, bench_fts_warm_query, bench_fts_connection_pool_query, bench_fts_query_selectivity, bench_fts_insert_then_query, bench_fts_segment_churn_query, bench_fts_single_row_commit_churn, bench_fts_large_merge_boundary, bench_fts_fragmented_delete, bench_fts_fragmented_registry_scan
+    targets = bench_fts_cold_query, bench_fts_warm_query, bench_fts_connection_pool_query, bench_fts_query_selectivity, bench_fts_newest_first, bench_fts_insert_then_query, bench_fts_segment_churn_query, bench_fts_single_row_commit_churn, bench_fts_large_merge_boundary, bench_fts_fragmented_delete, bench_fts_fragmented_registry_scan
 }
 
 #[cfg(feature = "test_helper")]
