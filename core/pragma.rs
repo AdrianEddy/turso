@@ -202,6 +202,10 @@ pub fn pragma_for(pragma: &PragmaName) -> Pragma {
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["fts_merge_threshold"],
         ),
+        PragmaName::FtsCacheSize => Pragma::new(
+            PragmaFlags::NoColumns1 | PragmaFlags::Result0 | PragmaFlags::SchemaReq,
+            &["fts_cache_size"],
+        ),
         DeferForeignKeys => Pragma::new(
             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
             &["defer_foreign_keys"],
@@ -533,9 +537,11 @@ impl PragmaVirtualTableCursor {
         // return the same rowids, as SQLite does.
         self.pos = 0;
 
-        // TODO: only synchronous supports a schema arg so far. Unblock the
-        // rest one by one, then delete this check.
-        if schema.is_some() && self.pragma_name != "synchronous" {
+        // TODO: only synchronous and fts_cache_size support a schema arg so
+        // far. Unblock the rest one by one, then delete this check.
+        if schema.is_some()
+            && !matches!(self.pragma_name.as_str(), "synchronous" | "fts_cache_size")
+        {
             return Err(LimboError::ParseError(format!(
                 "Schema argument is not supported yet (got schema: '{}')",
                 schema.unwrap()

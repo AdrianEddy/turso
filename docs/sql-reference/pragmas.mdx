@@ -630,6 +630,37 @@ PRAGMA fts_merge_threshold = 0;    -- disable write-path merging
 PRAGMA fts_merge_threshold = -1;   -- error: must be 0 (disabled) or a positive integer
 ```
 
+### fts_cache_size
+
+<Info>
+**Turso Extension**: the cache of the `fts` index method has no SQLite equivalent.
+</Info>
+
+Returns or sets the most bytes of `fts` index segments that a database keeps in memory
+between statements, for all its `fts` indexes together. The default is 201326592 (192 MiB).
+A statement that reads an `fts` index loads every segment of the index into memory while
+it runs, whatever the limit. When the statement ends, the database keeps the segments, and
+the searchers built over them, for the statements that come later, as long as the segments
+fit in the limit. A searcher stays only together with all of its segments, so an index that
+is larger than the limit is loaded again by every statement that reads it. Set the limit to
+the size of the indexes that you search, or larger, to keep searches fast; set it to `0` to
+keep nothing.
+
+The setting belongs to the database, so every connection to it reads and changes the same
+value. Lowering it removes cached segments at once.
+
+Each database has its own limit: `PRAGMA temp.fts_cache_size` and `PRAGMA aux.fts_cache_size`
+read or set the limit of the temporary database of the connection and of the attached database
+`aux`. As in SQLite, naming `temp` creates the temporary database if the connection has none
+yet.
+
+```sql
+PRAGMA fts_cache_size;               -- 201326592
+PRAGMA fts_cache_size = 536870912;   -- keep up to 512 MiB of fts segments
+PRAGMA fts_cache_size = 0;           -- keep nothing between statements
+PRAGMA fts_cache_size = -1;          -- error: must be 0 or a positive number of bytes
+```
+
 ## Integrity Checks
 
 ### integrity_check

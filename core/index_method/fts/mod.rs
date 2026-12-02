@@ -21,7 +21,7 @@
 use crate::alloc::TursoVecInExt;
 use crate::alloc::{DynAllocator, DynVec, TursoFromIterator};
 use crate::ast::{self, Select, SortOrder};
-use crate::sync::{Arc, Weak};
+use crate::sync::{Arc, OnceLock, Weak};
 use crate::types::IOResultOr;
 use crate::{
     index_method::{
@@ -40,7 +40,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::{
     cell::RefCell,
@@ -65,10 +65,13 @@ use tantivy::{
 };
 use uncased::UncasedStr;
 
+mod cache;
 mod directory;
 mod format;
 mod rows;
 
+pub(crate) use cache::FtsCache;
+use cache::SearcherView;
 use directory::{BuildDirectory, FileBytes, SnapshotDirectory};
 use format::{
     alive_bitset_bytes, document_tombstone_path, parse_document_identity, parse_segment_id,
@@ -161,42 +164,6 @@ const FTS_MAX_QUERY_BYTES: usize = 16 * 1024;
 /// recursive parser against stack overflow.
 const FTS_MAX_QUERY_NESTING: usize = 64;
 
-/// Maximum assembled searchers retained per FTS attachment. Entries are
-/// keyed by the visible segment set (plus per-segment tombstone state), so
-/// any snapshot seeing the same set shares one entry.
-const FTS_MAX_CACHED_SEARCHERS: usize = 4;
-
-/// Aggregate resident byte budget for the shared per-segment cache.
-///
-/// This bounds only what is *retained for reuse* after a statement
-/// finishes. It is not a bound on live memory: a cursor keeps every visible
-/// segment resident while it runs, however large the index is, because
-/// Tantivy reads through synchronous callbacks that cannot fall back to
-/// storage I/O.
-const FTS_MAX_RETAINED_CACHE_BYTES: usize = 192 * 1024 * 1024;
-
-#[cfg(any(feature = "test_helper", feature = "simulator"))]
-crate::thread::thread_local! {
-    static FTS_RETAINED_CACHE_BYTES_OVERRIDE: core::cell::Cell<Option<usize>> =
-        const { core::cell::Cell::new(None) };
-}
-
-/// Set the byte limit for cache data kept between statements on the current thread.
-/// Tests can reach the limit without indexes that use hundreds of MiB.
-/// Pass `None` to restore the default.
-#[cfg(any(feature = "test_helper", feature = "simulator"))]
-pub fn set_fts_retained_cache_bytes_for_test(bytes: Option<usize>) {
-    FTS_RETAINED_CACHE_BYTES_OVERRIDE.with(|cell| cell.set(bytes));
-}
-
-fn fts_max_retained_cache_bytes() -> usize {
-    #[cfg(any(feature = "test_helper", feature = "simulator"))]
-    if let Some(bytes) = FTS_RETAINED_CACHE_BYTES_OVERRIDE.with(|cell| cell.get()) {
-        return bytes;
-    }
-    FTS_MAX_RETAINED_CACHE_BYTES
-}
-
 /// Mint distinct on-disk index incarnations within one process.
 static NEXT_FTS_INDEX_INCARNATION: AtomicU64 = AtomicU64::new(1);
 /// Gives distinct document identity ranges to cursors that have no IO
@@ -206,6 +173,9 @@ static NEXT_FTS_IDENTITY_BASE: AtomicU64 = AtomicU64::new(1);
 /// Distinguishes cursor instances within a process so a cursor can recognize
 /// its own claim on the per-index writer slot across re-entrant calls.
 static NEXT_FTS_CURSOR_INSTANCE: AtomicU64 = AtomicU64::new(1);
+/// Distinguishes attachments within a process: the searchers that an
+/// attachment assembles are cached under its id.
+static NEXT_FTS_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
 
 const ROWID_FIELD: &str = "rowid";
 /// Fast fields that hold each document's identity. The index assigns it
@@ -464,73 +434,22 @@ struct FtsWriterSlot {
 struct FtsRuntimeStats {
     /// Immutable segments built by this attachment (one per flush boundary).
     segment_builds: AtomicUsize,
-    /// Searcher-cache lookups / hits / misses.
+    /// Lookups, hits and misses of this attachment's searchers in the
+    /// database's FTS cache.
     read_cache_lookups: AtomicUsize,
     read_cache_hits: AtomicUsize,
     read_cache_misses: AtomicUsize,
-    /// Segments whose chunks were loaded from backing storage (byte-cache
-    /// misses).
+    /// Segments whose chunks were loaded from backing storage because the
+    /// database's FTS cache did not hold them.
     segment_loads: AtomicUsize,
+    /// Segments and searchers that the database's FTS cache did not keep:
+    /// each alone is larger than `PRAGMA fts_cache_size`, or, for a searcher,
+    /// another cursor cached other bytes of one of its segments.
+    cache_admission_rejections: AtomicUsize,
     /// Segments a merge got, and segments a merge skipped because another
     /// merge held them.
     merge_segments_claimed: AtomicUsize,
     merge_segments_skipped: AtomicUsize,
-}
-
-/// Shared per-segment byte cache: segment id → resident file bytes.
-///
-/// A segment's bytes never change, so entries need no snapshot identity and
-/// are shared by every connection. Uncommitted segments may be inserted by
-/// their writing transaction: their ids are unguessable and only
-/// discoverable through visible registry rows, so other snapshots can never
-/// look them up; rollback purges them.
-#[derive(Debug, Default)]
-struct SegmentByteCache {
-    /// Least recently used first. When a query looks up its segments in
-    /// the same order as the previous query, each hit is at the front.
-    /// `VecDeque::remove` then moves no other entry, but `Vec::remove`
-    /// moves all of them.
-    entries: VecDeque<(SegmentId, Arc<SegmentData>)>,
-}
-
-impl SegmentByteCache {
-    fn total_bytes(&self) -> usize {
-        self.entries.iter().fold(0usize, |total, (_, data)| {
-            total.saturating_add(data.total_bytes)
-        })
-    }
-
-    fn get(&mut self, id: &SegmentId) -> Option<Arc<SegmentData>> {
-        if fts_max_retained_cache_bytes() == 0 {
-            self.entries.clear();
-            return None;
-        }
-        let position = self.entries.iter().position(|(entry, _)| entry == id)?;
-        let entry = self
-            .entries
-            .remove(position)
-            .expect("position() returned an index in the cache");
-        let data = Arc::clone(&entry.1);
-        self.entries.push_back(entry);
-        Some(data)
-    }
-
-    fn put(&mut self, id: SegmentId, data: Arc<SegmentData>, budget: usize) {
-        if budget == 0 {
-            self.entries.clear();
-            return;
-        }
-        self.entries.retain(|(entry, _)| *entry != id);
-        self.entries.push_back((id, data));
-        // Always keep the newest entry; evict older ones to fit the budget.
-        while self.entries.len() > 1 && self.total_bytes() > budget {
-            self.entries.pop_front();
-        }
-    }
-
-    fn remove(&mut self, id: &SegmentId) {
-        self.entries.retain(|(entry, _)| entry != id);
-    }
 }
 
 /// Cache identity of one assembled searcher: the visible segment set with
@@ -556,55 +475,25 @@ fn searcher_key(segments: &[LoadedSegment]) -> SearcherKey {
     key
 }
 
-struct SearcherCacheEntry {
-    key: SearcherKey,
-    index: Index,
-    reader: IndexReader,
-    parser: Arc<tantivy::query::QueryParser>,
-    rowid_readers: Arc<[Column<i64>]>,
-}
-
-#[derive(Default)]
-struct SearcherCache {
-    /// Least recently used first.
-    entries: Vec<SearcherCacheEntry>,
-}
-
-impl SearcherCache {
-    fn get(&mut self, key: &SearcherKey) -> Option<&SearcherCacheEntry> {
-        if fts_max_retained_cache_bytes() == 0 {
-            self.entries.clear();
-            return None;
-        }
-        let position = self.entries.iter().position(|entry| &entry.key == key)?;
-        let entry = self.entries.remove(position);
-        self.entries.push(entry);
-        self.entries.last()
-    }
-
-    fn put(&mut self, entry: SearcherCacheEntry) {
-        if fts_max_retained_cache_bytes() == 0 {
-            self.entries.clear();
-            return;
-        }
-        self.entries.retain(|existing| existing.key != entry.key);
-        self.entries.push(entry);
-        while self.entries.len() > FTS_MAX_CACHED_SEARCHERS {
-            self.entries.remove(0);
-        }
-    }
-
-    fn purge_segments(&mut self, ids: &[SegmentId]) {
-        self.entries
-            .retain(|entry| !entry.key.iter().any(|(id, _, _)| ids.contains(id)));
-    }
-}
-
 /// Attachment-level shared state.
-#[derive(Default)]
 struct FtsShared {
-    segment_bytes: Mutex<SegmentByteCache>,
-    searchers: Mutex<SearcherCache>,
+    /// Identifies the searchers of this attachment in the database's FTS
+    /// cache.
+    id: u64,
+    /// The incarnation of the index (`FtsControl::index_incarnation`), which
+    /// identifies the segments of the index in the database's FTS cache for
+    /// every attachment of the index. 0 until a cursor of this attachment
+    /// reads the control row or creates the index, or the attachment that
+    /// this one replaces knows it.
+    index_incarnation: AtomicU64,
+    /// The FTS cache of the database whose schema holds this index. The first
+    /// cursor that opens the index sets it, or the attachment that this one
+    /// replaces, so until then nothing of the index is cached.
+    /// `IndexMethod::attach` cannot set it: it gets no database, the index
+    /// method comes from the main database's symbols also for the schemas of
+    /// attached and temp databases, and in-place `VACUUM` installs a schema
+    /// that it parsed on a temporary database.
+    cache: OnceLock<Arc<FtsCache>>,
     /// The one cursor currently allowed to flush this index per connection.
     writer_slot: Mutex<Option<FtsWriterSlot>>,
     /// Throwaway index used only to mint `SegmentMeta` values for
@@ -627,6 +516,86 @@ impl std::fmt::Debug for FtsShared {
 }
 
 impl FtsShared {
+    fn new() -> Self {
+        Self {
+            id: NEXT_FTS_ATTACHMENT_ID.fetch_add(1, Ordering::Relaxed),
+            index_incarnation: AtomicU64::new(0),
+            cache: OnceLock::new(),
+            writer_slot: Mutex::default(),
+            scratch: Mutex::default(),
+            visible_segment_estimate: AtomicUsize::default(),
+            stats: FtsRuntimeStats::default(),
+        }
+    }
+
+    /// The state of the attachment that replaces this one for the same index
+    /// (`ALTER TABLE ... RENAME COLUMN`). It keeps the database's FTS cache
+    /// and the incarnation of the index, so the new attachment counts and
+    /// drops the cached segments of the index before a cursor opens it.
+    fn for_replacement(&self) -> Self {
+        let shared = Self::new();
+        if let Some(cache) = self.cache.get() {
+            shared.bind_cache(cache);
+        }
+        if let Some(incarnation) = self.index_incarnation() {
+            shared.set_index_incarnation(incarnation);
+        }
+        shared
+    }
+
+    fn cache(&self) -> Option<&FtsCache> {
+        self.cache.get().map(Arc::as_ref)
+    }
+
+    /// Sets the FTS cache of the database that a cursor opened the index in.
+    fn bind_cache(&self, cache: &Arc<FtsCache>) {
+        let bound = self.cache.get_or_init(|| Arc::clone(cache));
+        turso_assert!(
+            Arc::ptr_eq(bound, cache),
+            "an FTS index belongs to the schema of one database"
+        );
+    }
+
+    /// The incarnation of the index, once the attachment knows it.
+    fn index_incarnation(&self) -> Option<u64> {
+        match self.index_incarnation.load(Ordering::Relaxed) {
+            0 => None,
+            incarnation => Some(incarnation),
+        }
+    }
+
+    /// Sets the incarnation of the index, from the control row that a cursor
+    /// read or wrote.
+    fn set_index_incarnation(&self, incarnation: u64) {
+        self.index_incarnation.store(incarnation, Ordering::Relaxed);
+    }
+
+    /// The database's FTS cache and the incarnation of the index, once a
+    /// cursor has opened the index. Until then the attachment caches nothing,
+    /// and its cost estimate counts no cached bytes.
+    fn index_cache(&self) -> Option<(&FtsCache, u64)> {
+        Some((self.cache()?, self.index_incarnation()?))
+    }
+
+    /// Caches the bytes of a segment of the index in the database's FTS
+    /// cache.
+    fn cache_segment(&self, id: SegmentId, data: &Arc<SegmentData>) {
+        if let Some((cache, index)) = self.index_cache() {
+            let admitted = cache.insert_segment(index, id, data);
+            self.record_admission(admitted);
+        }
+    }
+
+    /// Counts an entry that the cache did not keep in
+    /// `cache_admission_rejections`.
+    fn record_admission(&self, admitted: bool) {
+        if !admitted {
+            self.stats
+                .cache_admission_rejections
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The scratch index exists because tantivy only hands out `SegmentMeta`
     /// values through an `Index`'s segment inventory
     /// (`Index::new_segment_meta`), and the read path needs one per visible
@@ -647,6 +616,17 @@ impl FtsShared {
         .map_err(|e| LimboError::InternalError(format!("FTS scratch index: {e}")))?;
         *scratch = Some(index.clone());
         Ok(index)
+    }
+}
+
+impl Drop for FtsShared {
+    fn drop(&mut self) {
+        // No lookup can reach the searchers of a dropped attachment: the
+        // attachment that replaces it (RENAME COLUMN, a schema reparse) has
+        // another id. The segments stay for that attachment.
+        if let Some(cache) = self.cache() {
+            cache.remove_searchers(self.id);
+        }
     }
 }
 
@@ -907,7 +887,7 @@ impl FtsIndexAttachment {
             patterns,
             field_weights,
             ngram_window,
-            shared: Arc::new(FtsShared::default()),
+            shared: Arc::new(FtsShared::new()),
         })
     }
 }
@@ -1054,7 +1034,9 @@ impl IndexMethodAttachment for FtsIndexAttachment {
                 *weights = crate::types::Text::new(renamed_weights);
             }
         }
-        Ok(Some(Arc::new(FtsIndexAttachment::new(dialect, cfg)?)))
+        let mut attachment = FtsIndexAttachment::new(dialect, cfg)?;
+        attachment.shared = Arc::new(self.shared.for_replacement());
+        Ok(Some(Arc::new(attachment)))
     }
 }
 
@@ -1133,8 +1115,8 @@ enum FtsState {
     },
     /// Range-scanning the visible tombstone rows.
     ScanTombs { seeked: bool, advance_pending: bool },
-    /// Loading chunk rows for visible segments absent from the byte cache.
-    /// `queue` holds indices into `scan_descriptors`.
+    /// Loading chunk rows for visible segments that the database's FTS cache
+    /// does not hold. `queue` holds indices into `scan_descriptors`.
     LoadChunks {
         queue: Vec<usize>,
         pos: usize,
@@ -1306,7 +1288,7 @@ pub struct FtsCursor {
     merge_claim: Option<SegmentClaimer>,
     optimize_state: OptimizeState,
     statement_commit_state: StatementCommitState,
-    /// Segment ids this transaction published into the shared byte cache;
+    /// Segment ids this transaction published into the database's FTS cache;
     /// purged on rollback.
     own_published: Vec<SegmentId>,
 
@@ -1503,7 +1485,7 @@ impl FtsCursor {
     }
 
     /// Assemble the Tantivy view (index, reader, searcher, parser) over the
-    /// cursor's in-memory segment set, consulting the shared searcher cache
+    /// cursor's in-memory segment set, consulting the database's FTS cache
     /// first. Pure CPU work — every byte is already resident.
     fn build_snapshot_view(&mut self, publish_to_cache: bool) -> Result<()> {
         let key = searcher_key(&self.segments);
@@ -1511,16 +1493,20 @@ impl FtsCursor {
             .stats
             .read_cache_lookups
             .fetch_add(1, Ordering::Relaxed);
-        if let Some(entry) = self.shared.searchers.lock().get(&key) {
+        let cached = self
+            .shared
+            .cache()
+            .and_then(|cache| cache.searcher(self.shared.id, &key));
+        if let Some(view) = cached {
             self.shared
                 .stats
                 .read_cache_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.searcher = Some(entry.reader.searcher());
-            self.index = Some(entry.index.clone());
-            self.reader = Some(entry.reader.clone());
-            self.cached_parser = Some(Arc::clone(&entry.parser));
-            self.rowid_readers = Arc::clone(&entry.rowid_readers);
+            self.searcher = Some(view.reader.searcher());
+            self.index = Some(view.index);
+            self.reader = Some(view.reader);
+            self.cached_parser = Some(view.parser);
+            self.rowid_readers = view.rowid_readers;
             return Ok(());
         }
         self.shared
@@ -1576,13 +1562,22 @@ impl FtsCursor {
             })
             .collect::<Result<_>>()?;
         if publish_to_cache {
-            self.shared.searchers.lock().put(SearcherCacheEntry {
-                key,
-                index: index.clone(),
-                reader: IndexReader::clone(&reader),
-                parser: Arc::clone(&parser),
-                rowid_readers: Arc::clone(&rowid_readers),
-            });
+            if let Some((cache, index_incarnation)) = self.shared.index_cache() {
+                let view = SearcherView {
+                    index: index.clone(),
+                    reader: IndexReader::clone(&reader),
+                    parser: Arc::clone(&parser),
+                    rowid_readers: Arc::clone(&rowid_readers),
+                };
+                let admitted = cache.insert_searcher(
+                    index_incarnation,
+                    self.shared.id,
+                    key,
+                    view,
+                    &self.segments,
+                );
+                self.shared.record_admission(admitted);
+            }
         }
         self.searcher = Some(searcher);
         self.index = Some(index);
@@ -1592,7 +1587,7 @@ impl FtsCursor {
         Ok(())
     }
 
-    /// Whether this cursor's assembled view may enter the shared searcher
+    /// Whether this cursor's assembled view may enter the database's FTS
     /// cache. A view containing this transaction's own uncommitted segments
     /// is keyed by ids other snapshots cannot construct, so sharing it is
     /// harmless — but it would waste a cache slot; keep only clean views.
@@ -1624,9 +1619,9 @@ impl FtsCursor {
     /// `probe_only`, just the format detection) is complete.
     ///
     /// The machine runs three range scans over the backing rows — registry
-    /// descriptors, tombstones, then chunks of segments the byte cache does
-    /// not hold — and assembles the Tantivy view from the result. A store
-    /// with no control row is either empty or was written by the
+    /// descriptors, tombstones, then chunks of segments the database's FTS
+    /// cache does not hold — and assembles the Tantivy view from the result.
+    /// A store with no control row is either empty or was written by the
     /// pre-registry FTS implementation; the latter is refused with a
     /// rebuild hint, since that layout is not readable by this code.
     fn drive_open(&mut self) -> IOResultOr<()> {
@@ -1691,12 +1686,14 @@ impl FtsCursor {
                         self.state = FtsState::ProbeFormat { rewound: false };
                         continue;
                     }
-                    self.control = Some(match FtsControl::decode(&bytes)? {
+                    let control = match FtsControl::decode(&bytes)? {
                         ControlRecord::Current(control) => control,
                         ControlRecord::OtherVersion(format_version) => {
                             return Err(self.unsupported_format_error(format_version).into());
                         }
-                    });
+                    };
+                    self.shared.set_index_incarnation(control.index_incarnation);
+                    self.control = Some(control);
                     if self.probe_only {
                         // Insert fast path: the store is v2; nothing else
                         // needs loading to append segments.
@@ -1984,11 +1981,7 @@ impl FtsCursor {
                             .stats
                             .segment_loads
                             .fetch_add(1, Ordering::Relaxed);
-                        self.shared.segment_bytes.lock().put(
-                            descriptor.segment_id,
-                            Arc::clone(&data),
-                            fts_max_retained_cache_bytes(),
-                        );
+                        self.shared.cache_segment(descriptor.segment_id, &data);
                         self.scan_data.insert(descriptor.segment_id, data);
                         *pos += 1;
                         *seeked = false;
@@ -2053,13 +2046,17 @@ impl FtsCursor {
         }
     }
 
-    /// The state that loads chunk rows for scanned descriptors the byte
-    /// cache does not already hold. Cache hits are collected here.
+    /// The state that loads chunk rows for scanned descriptors the
+    /// database's FTS cache does not already hold. Cache hits are collected
+    /// here, under one hold of the cache's lock.
     fn chunk_load_state(&mut self) -> FtsState {
         let mut queue = Vec::new();
-        let mut cache = self.shared.segment_bytes.lock();
+        let mut cache = self.shared.cache().map(FtsCache::segment_lookup);
         for (idx, descriptor) in self.scan_descriptors.iter().enumerate() {
-            match cache.get(&descriptor.segment_id) {
+            match cache
+                .as_mut()
+                .and_then(|cache| cache.segment(&descriptor.segment_id))
+            {
                 Some(data) => {
                     self.scan_data.insert(descriptor.segment_id, data);
                 }
@@ -2192,11 +2189,7 @@ impl FtsCursor {
             if let Some(segment) = segment {
                 inserts.extend(rows);
                 self.own_published.push(segment.id());
-                self.shared.segment_bytes.lock().put(
-                    segment.id(),
-                    Arc::clone(&segment.data),
-                    fts_max_retained_cache_bytes(),
-                );
+                self.shared.cache_segment(segment.id(), &segment.data);
                 new_segment = Some(segment);
             }
         }
@@ -2491,6 +2484,7 @@ impl FtsCursor {
         // conflicts on the base row and never commits.
         let mut deletes = Vec::new();
         let mut new_segments = Vec::new();
+        let mut merged_ids = Vec::with_capacity(candidate_ids.len());
         for segment in &self.segments {
             let id = segment.id();
             if candidate_ids.contains(&id) {
@@ -2500,10 +2494,13 @@ impl FtsCursor {
                         .tombstoned_identities()
                         .map(|identity| PathTarget::Exact(document_tombstone_path(identity))),
                 );
-                self.shared.segment_bytes.lock().remove(&id);
+                merged_ids.push(id);
             } else {
                 new_segments.push(segment.clone());
             }
+        }
+        if let Some(cache) = self.shared.cache() {
+            cache.remove_segments(&merged_ids);
         }
         let mut inserts = Vec::new();
         if let Some((segment, rows)) = merged {
@@ -2515,11 +2512,7 @@ impl FtsCursor {
             );
             inserts = rows;
             self.own_published.push(segment.id());
-            self.shared.segment_bytes.lock().put(
-                segment.id(),
-                Arc::clone(&segment.data),
-                fts_max_retained_cache_bytes(),
-            );
+            self.shared.cache_segment(segment.id(), &segment.data);
             new_segments.push(segment);
         }
         self.publish = Some(PendingPublish {
@@ -2665,20 +2658,14 @@ impl FtsCursor {
     }
 
     /// Purge this transaction's published-but-uncommitted segments from the
-    /// shared caches (rollback paths).
+    /// database's FTS cache (rollback paths).
     fn purge_own_published(&mut self) {
         if self.own_published.is_empty() {
             return;
         }
-        let mut bytes = self.shared.segment_bytes.lock();
-        for id in &self.own_published {
-            bytes.remove(id);
+        if let Some(cache) = self.shared.cache() {
+            cache.remove_segments(&self.own_published);
         }
-        drop(bytes);
-        self.shared
-            .searchers
-            .lock()
-            .purge_segments(&self.own_published);
         self.own_published.clear();
     }
 
@@ -3072,7 +3059,9 @@ impl IndexMethodCursor for FtsCursor {
     fn create(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         let conn = context.connection()?;
         let database_id = context.database().id;
-        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
+        let database = conn.get_source_database(database_id);
+        self.allocator = database.allocators.fts.clone();
+        self.shared.bind_cache(&database.fts_cache);
         self.database_id = Some(database_id);
         self.connection = Some(Arc::downgrade(&conn));
         if self.is_publishing() {
@@ -3083,6 +3072,7 @@ impl IndexMethodCursor for FtsCursor {
         self.open_cursor(&conn, database_id)?;
         self.claim_writer_slot()?;
         let control = FtsControl::new(self.mint_index_incarnation());
+        self.shared.set_index_incarnation(control.index_incarnation);
         self.publish = Some(PendingPublish {
             inserter: Some(RowInserter::new(vec![PendingRow {
                 path: FTS2_CONTROL_PATH.to_string(),
@@ -3106,7 +3096,9 @@ impl IndexMethodCursor for FtsCursor {
     fn destroy(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         let conn = context.connection()?;
         let database_id = context.database().id;
-        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
+        let database = conn.get_source_database(database_id);
+        self.allocator = database.allocators.fts.clone();
+        self.shared.bind_cache(&database.fts_cache);
         self.database_id = Some(database_id);
         self.connection = Some(Arc::downgrade(&conn));
         if let Some(op) = self.pending_store_op.as_mut() {
@@ -3123,18 +3115,27 @@ impl IndexMethodCursor for FtsCursor {
         self.open_cursor(&conn, database_id)?;
         self.claim_writer_slot()?;
 
-        // Drop in-memory state and shared caches. The drop is not committed
-        // yet, but a recreated index mints fresh segment ids, so no stale
-        // cache entry can ever validate against it; clearing is safe and
-        // frees the bytes immediately.
+        // Drop in-memory state and this index's entries in the database's
+        // FTS cache: the searchers of this attachment, and the segments of
+        // the index with the searchers of every attachment that read them.
+        // The drop is not committed yet, but a recreated index mints fresh
+        // segment ids, so no stale cache entry can ever validate against it;
+        // removing them is safe and frees the bytes immediately. If no cursor
+        // of this attachment has read the incarnation of the index (it was
+        // not opened since a schema reparse), the segments of the index stay
+        // until the cache needs the room or the last connection closes.
         self.segments.clear();
         self.snapshot_loaded = false;
         self.invalidate_snapshot_view();
         self.fts_dir_cursor = None;
         self.backing = None;
         self.control = None;
-        *self.shared.segment_bytes.lock() = SegmentByteCache::default();
-        *self.shared.searchers.lock() = SearcherCache::default();
+        if let Some(cache) = self.shared.cache() {
+            cache.remove_searchers(self.shared.id);
+            if let Some(index_incarnation) = self.shared.index_incarnation() {
+                cache.remove_index(index_incarnation);
+            }
+        }
 
         let mut op = context.drop_backing_schema(&self.store.schema)?;
         if let IOResult::IO(io) = op.step()? {
@@ -3151,7 +3152,9 @@ impl IndexMethodCursor for FtsCursor {
     fn open_read(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         let conn = context.connection()?;
         let database_id = context.database().id;
-        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
+        let database = conn.get_source_database(database_id);
+        self.allocator = database.allocators.fts.clone();
+        self.shared.bind_cache(&database.fts_cache);
         self.database_id = Some(database_id);
         self.connection = Some(Arc::downgrade(&conn));
         if matches!(self.state, FtsState::Ready) {
@@ -3167,7 +3170,9 @@ impl IndexMethodCursor for FtsCursor {
     fn open_write(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         let conn = context.connection()?;
         let database_id = context.database().id;
-        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
+        let database = conn.get_source_database(database_id);
+        self.allocator = database.allocators.fts.clone();
+        self.shared.bind_cache(&database.fts_cache);
         self.database_id = Some(database_id);
         self.connection = Some(Arc::downgrade(&conn));
         self.opening_for_write = true;
@@ -3792,7 +3797,8 @@ impl IndexMethodCursor for FtsCursor {
     }
 
     fn on_transaction_committed(&mut self, _context: &IndexMethodContext) {
-        // Own segments are durable now; the shared byte cache entries stay.
+        // Own segments are durable now; their entries in the database's FTS
+        // cache stay.
         self.own_published.clear();
     }
 
@@ -3835,7 +3841,9 @@ impl IndexMethodCursor for FtsCursor {
     fn optimize(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         let conn = context.connection()?;
         let database_id = context.database().id;
-        self.allocator = conn.get_source_database(database_id).allocators.fts.clone();
+        let database = conn.get_source_database(database_id);
+        self.allocator = database.allocators.fts.clone();
+        self.shared.bind_cache(&database.fts_cache);
         self.database_id = Some(database_id);
         self.connection = Some(Arc::downgrade(&conn));
 
@@ -3980,13 +3988,17 @@ impl IndexMethodCursor for FtsCursor {
 
         // Cost model:
         // - Load cost: the dominant real cost. A cold query materializes the
-        //   visible segments in memory, linear in index bytes. Segments
-        //   resident in the shared byte cache make the load warm.
+        //   visible segments in memory, linear in index bytes. Segments of
+        //   this index resident in the database's FTS cache make the load
+        //   warm.
         // - Base cost: logarithmic in vocabulary size (approximated by table size)
         // - Posting traversal: stops at LIMIT for unordered streaming patterns
         // - Scoring: omitted for MATCH-only and rowid-ordered patterns
         // - Top-k materialization: required for global score or rowid ordering
-        let retained_bytes = self.shared.segment_bytes.lock().total_bytes();
+        let retained_bytes = self
+            .shared
+            .index_cache()
+            .map_or(0, |(cache, index)| cache.index_bytes(index));
         const ESTIMATED_INDEX_BYTES_PER_ROW: f64 = 64.0;
         const PAGE_BYTES: f64 = 4096.0;
         let load_cost = if retained_bytes > 0 {
@@ -4032,9 +4044,17 @@ impl IndexMethodCursor for FtsCursor {
             manifest_file_count: self.snapshot_loaded.then_some(file_count),
             storage_file_count: file_count,
             segment_count: self.snapshot_loaded.then_some(self.segments.len()),
-            cached_connection_count: Some(self.shared.searchers.lock().entries.len()),
-            cached_bytes: Some(self.shared.segment_bytes.lock().total_bytes()),
-            cache_admission_rejections: None,
+            // The searchers of this attachment, and the bytes of every index
+            // of the database, which `PRAGMA fts_cache_size` limits. No
+            // cursor opened the index yet if there is no cache.
+            cached_connection_count: self
+                .shared
+                .cache()
+                .map(|cache| cache.searcher_count(self.shared.id)),
+            cached_bytes: self.shared.cache().map(FtsCache::retained_bytes),
+            cache_admission_rejections: Some(
+                stats.cache_admission_rejections.load(Ordering::Relaxed),
+            ),
             // Writers are transaction-private in format v2; there is no
             // shared retained writer.
             cached_writer: Some(false),
@@ -4049,7 +4069,7 @@ impl IndexMethodCursor for FtsCursor {
             read_cache_misses: Some(stats.read_cache_misses.load(Ordering::Relaxed)),
             // In format v2 the registry scan is cheap and runs per
             // snapshot; the expensive part is loading segment bytes, which
-            // the shared byte cache avoids. Report byte loads here.
+            // the database's FTS cache avoids. Report byte loads here.
             full_snapshot_loads: Some(stats.segment_loads.load(Ordering::Relaxed)),
             manifest_validation_hits: None,
             manifest_validation_misses: None,

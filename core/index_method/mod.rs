@@ -39,6 +39,41 @@ pub const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf
 /// connection setting exists regardless of the feature.
 pub const DEFAULT_FTS_MERGE_THRESHOLD: i64 = 32;
 
+/// Default for `PRAGMA fts_cache_size`: the most bytes of FTS segments that a
+/// database keeps in memory between statements. Lives here (not in the
+/// feature-gated `fts` module) because the database setting exists regardless
+/// of the feature.
+pub const DEFAULT_FTS_CACHE_SIZE: usize = 192 * 1024 * 1024;
+
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+pub(crate) use fts::FtsCache;
+
+/// Without the `fts` module nothing is cached, but `PRAGMA fts_cache_size`
+/// still reads back the limit that was set, as `PRAGMA fts_merge_threshold`
+/// does.
+#[cfg(not(all(feature = "fts", not(target_family = "wasm"))))]
+pub(crate) struct FtsCache {
+    limit: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(not(all(feature = "fts", not(target_family = "wasm"))))]
+impl FtsCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit: std::sync::atomic::AtomicUsize::new(limit),
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// index method "entry point" which can create attachment of the method to the table with given configuration
 /// (this trait acts like a "factory")
 pub trait IndexMethod: std::fmt::Debug + Send + Sync {

@@ -371,25 +371,6 @@ fn query(connection: &Arc<Connection>, sql: &str) -> anyhow::Result<Vec<Vec<Valu
     anyhow::bail!("FTS query did not finish after 1000000 steps: {sql}")
 }
 
-pub(crate) struct FtsCacheOverride(bool);
-
-impl FtsCacheOverride {
-    pub(crate) fn new(disabled: bool) -> Self {
-        if disabled {
-            turso_core::index_method::fts::set_fts_retained_cache_bytes_for_test(Some(0));
-        }
-        Self(disabled)
-    }
-}
-
-impl Drop for FtsCacheOverride {
-    fn drop(&mut self) {
-        if self.0 {
-            turso_core::index_method::fts::set_fts_retained_cache_bytes_for_test(None);
-        }
-    }
-}
-
 impl crate::Stats {
     pub(crate) fn record_fts_op(&mut self, op: &Operation) {
         match op {
@@ -449,7 +430,6 @@ mod tests {
         for enable_mvcc in [false, true] {
             let whopper =
                 Whopper::new(FtsProfile::Snapshots.options(enable_mvcc).with_seed(813)).unwrap();
-            let _cache_override = FtsCacheOverride::new(true);
             let reader = &whopper.context.fibers[0].connection;
             let writer = &whopper.context.fibers[1].connection;
             reader

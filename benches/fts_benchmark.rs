@@ -810,14 +810,11 @@ fn setup_fts_fragmented_db(
 #[cfg(feature = "test_helper")]
 #[turso_macros::codspeed_criterion_benchmark]
 fn bench_fts_searcher_cache(criterion: &mut Criterion) {
-    use turso_core::index_method::{
-        fts::set_fts_retained_cache_bytes_for_test, IndexMethodContext,
-    };
+    use turso_core::index_method::IndexMethodContext;
     use turso_core::IOResult;
 
     let mut group = criterion.benchmark_group("FTS Searcher Cache");
     for budget in [1, 192 * 1024 * 1024] {
-        set_fts_retained_cache_bytes_for_test(Some(budget));
         let temp_dir = tempfile::tempdir().unwrap();
         #[allow(clippy::arc_with_non_send_sync)]
         let io = Arc::new(PlatformIO::new().unwrap());
@@ -832,6 +829,8 @@ fn bench_fts_searcher_cache(criterion: &mut Criterion) {
         .unwrap();
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute(format!("PRAGMA fts_cache_size = {budget}"))
             .unwrap();
         conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
         conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
@@ -879,10 +878,14 @@ fn bench_fts_searcher_cache(criterion: &mut Criterion) {
         }
         let stats = cursor.test_stats().unwrap().unwrap();
         assert_eq!(stats.segment_count, Some(3));
-        assert!(stats.cached_connection_count.unwrap() > 0);
         if budget == 1 {
+            // Each segment alone is larger than the cache, so the cache
+            // keeps no segment and no searcher.
             assert!(stats.full_snapshot_loads.unwrap() > 0);
-            assert!(stats.cached_bytes.unwrap() > budget);
+            assert_eq!(stats.cached_bytes, Some(0));
+            assert_eq!(stats.cached_connection_count, Some(0));
+        } else {
+            assert!(stats.cached_connection_count.unwrap() > 0);
         }
         drop(cursor);
         conn.execute("COMMIT").unwrap();
@@ -894,16 +897,19 @@ fn bench_fts_searcher_cache(criterion: &mut Criterion) {
         let after = counters.test_stats().unwrap().unwrap();
         let loads = after.full_snapshot_loads.unwrap() - before.full_snapshot_loads.unwrap();
         let hits = after.read_cache_hits.unwrap() - before.read_cache_hits.unwrap();
-        assert_eq!(hits, 10);
-        if budget > 1 {
+        if budget == 1 {
+            // Every query loads the three segments again.
+            assert_eq!(hits, 0);
+            assert_eq!(loads, 30);
+        } else {
+            assert_eq!(hits, 10);
             assert_eq!(loads, 0);
-            assert!(after.cached_bytes.unwrap() < budget);
+            assert!(after.cached_bytes.unwrap() <= budget);
         }
         eprintln!("budget={budget} rows=3000 segments=3 retained_bytes={} queries=10 segment_loads={loads} searcher_hits={hits}", after.cached_bytes.unwrap());
         group.bench_function(BenchmarkId::new("3000_rows_3_segments", budget), |b| {
             b.iter(|| check_fts_searcher_cache_query(&conn, &db));
         });
-        set_fts_retained_cache_bytes_for_test(None);
     }
     group.finish();
 }

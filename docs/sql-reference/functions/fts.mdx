@@ -385,6 +385,18 @@ UPDATE articles SET body = 'Updated content.' WHERE id = 5;
 DELETE FROM articles WHERE id = 5;
 ```
 
+### Memory
+
+A statement that reads an FTS index loads all segments of the index into memory. Between
+statements, the database keeps the segments of its FTS indexes for the statements that come
+later, up to [`PRAGMA fts_cache_size`](/docs/sql-reference/pragmas#fts_cache_size) bytes for all
+the indexes together (192 MiB by default). An index that is larger than the limit is loaded
+again by each statement that reads it.
+
+```sql
+PRAGMA fts_cache_size = 536870912;   -- keep up to 512 MiB of FTS segments
+```
+
 ---
 
 ## Comparison with SQLite FTS5

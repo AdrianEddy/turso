@@ -4,7 +4,7 @@ use crate::{
     alloc::TursoVecInExt,
     index_method::{
         IndexMethod, IndexMethodAttachment, IndexMethodConfiguration, IndexMethodCostContext,
-        IndexMethodCostEstimate,
+        IndexMethodCostEstimate, DEFAULT_FTS_CACHE_SIZE,
     },
     schema::IndexColumn,
 };
@@ -54,7 +54,15 @@ fn field_weights_rename_column() {
 }
 
 fn test_attachment() -> FtsIndexAttachment {
-    FtsIndexAttachment::with_patterns(
+    attachment_in_cache(&Arc::new(FtsCache::new(DEFAULT_FTS_CACHE_SIZE)), 1)
+}
+
+/// An attachment of the index whose incarnation is `index_incarnation`, in a
+/// database whose FTS cache is `cache`. The cursors of these tests open no
+/// database, so the attachment gets the cache and the incarnation that the
+/// first open would give it.
+fn attachment_in_cache(cache: &Arc<FtsCache>, index_incarnation: u64) -> FtsIndexAttachment {
+    let attachment = FtsIndexAttachment::with_patterns(
         IndexMethodConfiguration {
             table_name: "docs".to_string(),
             index_name: "docs_fts".to_string(),
@@ -66,7 +74,30 @@ fn test_attachment() -> FtsIndexAttachment {
         },
         Vec::new(),
     )
-    .unwrap()
+    .unwrap();
+    attachment.shared.bind_cache(cache);
+    attachment.shared.set_index_incarnation(index_incarnation);
+    attachment
+}
+
+/// Another attachment of the index of `attachment`, as a schema reparse makes
+/// one: its cursors find the same cache and the same index incarnation.
+fn reparsed_attachment(attachment: &FtsIndexAttachment) -> FtsIndexAttachment {
+    let (cache, index_incarnation) = (
+        attachment.shared.cache.get().unwrap(),
+        attachment.shared.index_incarnation().unwrap(),
+    );
+    attachment_in_cache(cache, index_incarnation)
+}
+
+/// Assembles the searcher of a cursor of `attachment` over `segments`, which
+/// enters the database's FTS cache.
+fn assemble_searcher(attachment: &FtsIndexAttachment, segments: &[LoadedSegment]) -> FtsCursor {
+    let mut cursor = FtsCursor::new(attachment);
+    cursor.segments = segments.to_vec();
+    cursor.snapshot_loaded = true;
+    cursor.ensure_searcher().unwrap();
+    cursor
 }
 
 #[test]
@@ -722,8 +753,8 @@ fn snapshots_with_different_segment_sets_do_not_share_searchers() {
 }
 
 #[test]
-fn segment_byte_cache_keeps_newest_and_respects_budget() {
-    let mut cache = SegmentByteCache::default();
+fn fts_cache_keeps_segments_within_the_limit() {
+    let cache = FtsCache::new(250);
     let make_data = |bytes: usize| {
         let mut files = HashMap::default();
         let mut data = DynVec::try_with_capacity_in(bytes, DynAllocator::default()).unwrap();
@@ -731,58 +762,244 @@ fn segment_byte_cache_keeps_newest_and_respects_budget() {
         files.insert("f".to_string(), Arc::new(data));
         Arc::new(SegmentData::new(files, SegmentIdentities::new(Vec::new())))
     };
+    let index = 1;
     let a = SegmentId::generate_random();
     let b = SegmentId::generate_random();
     let c = SegmentId::generate_random();
-    cache.put(a, make_data(100), 250);
-    cache.put(b, make_data(100), 250);
-    cache.put(c, make_data(100), 250);
-    assert!(cache.get(&a).is_none(), "oldest entry evicted over budget");
-    assert!(cache.get(&b).is_some());
-    assert!(cache.get(&c).is_some());
+    assert!(cache.insert_segment(index, a, &make_data(100)));
+    assert!(cache.insert_segment(index, b, &make_data(100)));
+    assert!(cache.insert_segment(index, c, &make_data(100)));
+    assert!(cache.segment(&a).is_none(), "oldest entry evicted");
+    assert!(cache.segment(&b).is_some());
+    assert!(cache.segment(&c).is_some());
+    assert_eq!(cache.retained_bytes(), 200);
 
-    // An entry larger than the whole budget is still kept (it is the
-    // newest); older entries are evicted to make room.
-    cache.put(a, make_data(1000), 250);
-    assert!(cache.get(&a).is_some());
-    assert!(cache.get(&b).is_none());
-    assert!(cache.get(&c).is_none());
+    // An entry larger than the limit is not cached, and the others stay.
+    assert!(!cache.insert_segment(index, a, &make_data(1000)));
+    assert!(cache.segment(&a).is_none());
+    assert!(cache.segment(&b).is_some());
+    assert!(cache.segment(&c).is_some());
 
-    cache.put(b, make_data(100), 0);
-    assert!(cache.get(&a).is_none());
-    assert!(cache.get(&b).is_none());
+    // Lowering the limit removes the least recently used entries at once.
+    assert!(cache.segment(&b).is_some());
+    cache.set_limit(150);
+    assert!(cache.segment(&c).is_none());
+    assert!(cache.segment(&b).is_some());
+    assert_eq!(cache.retained_bytes(), 100);
+
+    cache.set_limit(0);
+    assert!(cache.segment(&b).is_none());
+    assert_eq!(cache.retained_bytes(), 0);
+    assert!(!cache.insert_segment(index, b, &make_data(100)));
+    assert_eq!(cache.limit(), 0);
 }
 
-#[cfg(any(feature = "test_helper", feature = "simulator"))]
+#[test]
+fn fts_cache_keeps_searchers_together_with_their_segments() {
+    let attachment = test_attachment();
+    let cache = Arc::clone(attachment.shared.cache.get().unwrap());
+    let attachment_id = attachment.shared.id;
+    let (first, _) = build_and_load_segment(&attachment, &[(1, "alpha")]);
+    let (second, _) = build_and_load_segment(&attachment, &[(2, "bravo")]);
+    let both = first.data.total_bytes + second.data.total_bytes;
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.snapshot_loaded = true;
+    let mut assemble = |segments: Vec<LoadedSegment>| {
+        cursor.segments = segments;
+        cursor.invalidate_snapshot_view();
+        cursor.ensure_searcher().unwrap();
+        searcher_key(&cursor.segments)
+    };
+    let pair = assemble(vec![first.clone(), second.clone()]);
+    let single = assemble(vec![first.clone()]);
+
+    // A cached searcher keeps its segments cached. Both searchers read the
+    // first segment, whose bytes count once.
+    assert_eq!(cache.searcher_count(attachment_id), 2);
+    assert_eq!(cache.retained_bytes(), both);
+
+    // A limit below both segments removes the least recently used searcher
+    // first, then the segment that no cached searcher reads any more.
+    cache.set_limit(both - 1);
+    assert!(cache.searcher(attachment_id, &pair).is_none());
+    assert!(cache.searcher(attachment_id, &single).is_some());
+    assert_eq!(cache.retained_bytes(), first.data.total_bytes);
+
+    // A searcher whose segments do not fit in the limit is not cached.
+    let rejections = || {
+        attachment
+            .shared
+            .stats
+            .cache_admission_rejections
+            .load(Ordering::Relaxed)
+    };
+    let rejected_before = rejections();
+    let pair = assemble(vec![first, second]);
+    assert_eq!(rejections(), rejected_before + 1);
+    assert!(cache.searcher(attachment_id, &pair).is_none());
+    assert!(cache.retained_bytes() < both);
+}
+
 #[test]
 fn zero_cache_limit_removes_searchers_and_segment_bytes() {
     let attachment = test_attachment();
+    let cache = Arc::clone(attachment.shared.cache.get().unwrap());
+    let attachment_id = attachment.shared.id;
     let (segment, _) = build_and_load_segment(&attachment, &[(7, "alpha"), (11, "bravo")]);
     let mut cursor = FtsCursor::new(&attachment);
     cursor.segments = vec![segment.clone()];
     cursor.snapshot_loaded = true;
     cursor.ensure_searcher().unwrap();
     let key = searcher_key(&cursor.segments);
-    assert!(cursor.shared.searchers.lock().get(&key).is_some());
-    cursor
-        .shared
-        .segment_bytes
-        .lock()
-        .put(segment.id(), segment.data.clone(), usize::MAX);
+    assert!(cache.searcher(attachment_id, &key).is_some());
+    assert!(cache.segment(&segment.id()).is_some());
 
-    set_fts_retained_cache_bytes_for_test(Some(0));
-    let old_searcher_removed = cursor.shared.searchers.lock().get(&key).is_none();
-    let cached_segment_bytes = cursor.shared.segment_bytes.lock().get(&segment.id());
+    cache.set_limit(0);
+    assert!(cache.searcher(attachment_id, &key).is_none());
+    assert!(cache.segment(&segment.id()).is_none());
+    assert_eq!(cache.retained_bytes(), 0);
     cursor.invalidate_snapshot_view();
-    let rebuild_result = cursor.ensure_searcher();
-    let new_searcher_not_cached = cursor.shared.searchers.lock().get(&key).is_none();
-    set_fts_retained_cache_bytes_for_test(None);
-
-    assert!(old_searcher_removed);
-    assert!(cached_segment_bytes.is_none());
-    rebuild_result.unwrap();
-    assert!(new_searcher_not_cached);
+    cursor.ensure_searcher().unwrap();
+    assert!(cache.searcher(attachment_id, &key).is_none());
     assert_eq!(cursor.searcher.as_ref().unwrap().num_docs(), 2);
+}
+
+/// A limit of 0 keeps nothing, not even the searcher of an empty index, whose
+/// segments have no bytes.
+#[test]
+fn zero_cache_limit_keeps_no_searcher_of_an_empty_index() {
+    let attachment = test_attachment();
+    let cache = Arc::clone(attachment.shared.cache.get().unwrap());
+    let attachment_id = attachment.shared.id;
+    let mut cursor = assemble_searcher(&attachment, &[]);
+    assert_eq!(cache.searcher_count(attachment_id), 1);
+
+    cache.set_limit(0);
+    assert_eq!(cache.searcher_count(attachment_id), 0);
+    let rejections = || {
+        attachment
+            .shared
+            .stats
+            .cache_admission_rejections
+            .load(Ordering::Relaxed)
+    };
+    let rejected_before = rejections();
+    cursor.invalidate_snapshot_view();
+    cursor.ensure_searcher().unwrap();
+    assert_eq!(cache.searcher_count(attachment_id), 0);
+    assert_eq!(rejections(), rejected_before + 1);
+    assert_eq!(cursor.searcher.as_ref().unwrap().num_docs(), 0);
+}
+
+/// The searchers of an attachment go with the attachment, since the
+/// attachment that replaces it (after a schema reparse or RENAME COLUMN)
+/// cannot use them. The segments stay for that attachment.
+#[test]
+fn fts_cache_removes_the_searchers_of_a_dropped_attachment() {
+    let old = test_attachment();
+    let cache = Arc::clone(old.shared.cache.get().unwrap());
+    let (segment, _) = build_and_load_segment(&old, &[(1, "alpha"), (2, "bravo")]);
+    let segments = [segment];
+    assemble_searcher(&old, &segments);
+    let bytes = cache.retained_bytes();
+    let new = reparsed_attachment(&old);
+    assemble_searcher(&new, &segments);
+    let (old_id, new_id) = (old.shared.id, new.shared.id);
+    assert_eq!(cache.searcher_count(old_id), 1);
+    assert_eq!(cache.searcher_count(new_id), 1);
+    assert_eq!(cache.retained_bytes(), bytes);
+
+    drop(old);
+    assert_eq!(cache.searcher_count(old_id), 0);
+    assert_eq!(cache.searcher_count(new_id), 1);
+    assert_eq!(cache.retained_bytes(), bytes);
+}
+
+/// A segment counts for its index, whichever attachment of the index read it
+/// last, so the cost estimate of every attachment counts the cached bytes of
+/// the index. Removing the index removes its segments and the searchers of
+/// all its attachments, and keeps the entries of the other indexes.
+#[test]
+fn fts_cache_counts_segments_for_their_index() {
+    let docs = test_attachment();
+    let cache = Arc::clone(docs.shared.cache.get().unwrap());
+    let docs_again = reparsed_attachment(&docs);
+    let notes = attachment_in_cache(&cache, 2);
+    let (first, _) = build_and_load_segment(&docs, &[(1, "alpha")]);
+    let (second, _) = build_and_load_segment(&docs, &[(2, "bravo")]);
+    let (note, _) = build_and_load_segment(&notes, &[(3, "charlie")]);
+    let docs_bytes = first.data.total_bytes + second.data.total_bytes;
+    assemble_searcher(&docs, &[first.clone(), second]);
+    assemble_searcher(&docs_again, &[first]);
+    assemble_searcher(&notes, std::slice::from_ref(&note));
+    let index_bytes = |attachment: &FtsIndexAttachment| {
+        let (cache, index_incarnation) = attachment.shared.index_cache().unwrap();
+        cache.index_bytes(index_incarnation)
+    };
+    assert_eq!(index_bytes(&docs), docs_bytes);
+    assert_eq!(index_bytes(&docs_again), docs_bytes);
+    assert_eq!(index_bytes(&notes), note.data.total_bytes);
+
+    cache.remove_index(docs.shared.index_incarnation().unwrap());
+    assert_eq!(cache.searcher_count(docs.shared.id), 0);
+    assert_eq!(cache.searcher_count(docs_again.shared.id), 0);
+    assert_eq!(cache.searcher_count(notes.shared.id), 1);
+    assert_eq!(index_bytes(&docs), 0);
+    assert_eq!(cache.retained_bytes(), note.data.total_bytes);
+}
+
+/// Two cursors that load the same segment cold each hold their own copy of
+/// its bytes, and the cache counts one copy. A searcher over the copy that is
+/// not cached replaces it while no cached searcher reads the cached one, and
+/// is not kept once one does.
+#[test]
+fn fts_cache_counts_one_copy_of_a_segment_that_two_cold_loads_read() {
+    let attachment = test_attachment();
+    let cache = Arc::clone(attachment.shared.cache.get().unwrap());
+    let (index_incarnation, attachment_id) = (
+        attachment.shared.index_incarnation().unwrap(),
+        attachment.shared.id,
+    );
+    let (first_load, _) = build_and_load_segment(&attachment, &[(1, "alpha"), (2, "bravo")]);
+    // Another cold load of the same segment: equal bytes, another allocation.
+    let mut second_load = first_load.clone();
+    second_load.data = Arc::new(SegmentData::new(
+        first_load.data.files.clone(),
+        first_load.data.identities.clone(),
+    ));
+    let id = first_load.id();
+    // Both loaders cache the segment, and the cache keeps the first copy.
+    assert!(cache.insert_segment(index_incarnation, id, &first_load.data));
+    assert!(cache.insert_segment(index_incarnation, id, &second_load.data));
+    assert!(Arc::ptr_eq(&cache.segment(&id).unwrap(), &first_load.data));
+    let rejections = || {
+        attachment
+            .shared
+            .stats
+            .cache_admission_rejections
+            .load(Ordering::Relaxed)
+    };
+    let rejected_before = rejections();
+
+    // The second loader caches its searcher first. Its copy replaces the
+    // first one, which no cached searcher reads, and counts once.
+    let _second = assemble_searcher(&attachment, std::slice::from_ref(&second_load));
+    assert_eq!(cache.searcher_count(attachment_id), 1);
+    assert_eq!(cache.retained_bytes(), second_load.data.total_bytes);
+    assert!(Arc::ptr_eq(&cache.segment(&id).unwrap(), &second_load.data));
+
+    // The first loader's snapshot has one more delete, so its searcher is
+    // another entry, over the first copy. The cache cannot count that copy
+    // while a cached searcher reads the second one, so it does not keep the
+    // searcher, and the cursor still answers.
+    let mut tombstoned = first_load;
+    tombstoned.deleted.insert(0);
+    let first = assemble_searcher(&attachment, &[tombstoned]);
+    assert_eq!(rejections(), rejected_before + 1);
+    assert_eq!(cache.searcher_count(attachment_id), 1);
+    assert_eq!(cache.retained_bytes(), second_load.data.total_bytes);
+    assert!(Arc::ptr_eq(&cache.segment(&id).unwrap(), &second_load.data));
+    assert_eq!(first.searcher.as_ref().unwrap().num_docs(), 1);
 }
 
 #[test]

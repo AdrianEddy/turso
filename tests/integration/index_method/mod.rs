@@ -4490,8 +4490,8 @@ fn fts_insert_statements_never_load_the_index() {
     conn.execute("INSERT INTO docs VALUES (2, 'second appended document')")
         .unwrap();
     // The insert statements never read the index, and the segments they
-    // published are already resident in the shared byte cache — so nothing
-    // has been loaded from backing storage at all.
+    // published are already resident in the database's FTS cache — so
+    // nothing has been loaded from backing storage at all.
     let stats = fts_attachment_test_stats(&tmp_db, &conn, "docs", "docs_fts");
     assert_eq!(
         stats.full_snapshot_loads,
@@ -4509,8 +4509,9 @@ fn fts_insert_statements_never_load_the_index() {
     );
     let before_drop = fts_attachment_test_stats(&tmp_db, &conn, "docs", "docs_fts");
 
-    // Destroying an index must clear its shared caches so an index with the
-    // same name can be created immediately with a fresh incarnation.
+    // Destroying an index must remove its entries from the database's FTS
+    // cache so an index with the same name can be created immediately with a
+    // fresh incarnation.
     conn.execute("DROP INDEX docs_fts").unwrap();
     conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
         .unwrap();
@@ -4832,11 +4833,9 @@ fn fts_wal_alternating_connection_writes_stay_searchable() {
 /// A retained-cache budget too small to hold anything only affects
 /// performance: every committed document stays searchable, reloaded from
 /// the backing rows on each read.
-#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
 #[test]
 fn fts_tiny_retained_cache_budget_only_affects_performance() {
-    use turso_core::index_method::fts::set_fts_retained_cache_bytes_for_test;
-
     let tmp_db = TempDatabase::builder()
         .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
         .build();
@@ -4853,7 +4852,7 @@ fn fts_tiny_retained_cache_budget_only_affects_performance() {
         .execute("INSERT INTO docs VALUES (1, 'alpha stays visible')")
         .unwrap();
 
-    set_fts_retained_cache_bytes_for_test(Some(1));
+    conn_b.execute("PRAGMA fts_cache_size = 1").unwrap();
     conn_b
         .execute("INSERT INTO docs VALUES (2, 'bravo must survive')")
         .unwrap();
@@ -4867,7 +4866,7 @@ fn fts_tiny_retained_cache_budget_only_affects_performance() {
     conn_a
         .execute("INSERT INTO docs VALUES (3, 'charlie added later')")
         .unwrap();
-    set_fts_retained_cache_bytes_for_test(None);
+    conn_a.execute("PRAGMA fts_cache_size = 201326592").unwrap();
 
     assert_eq!(
         limbo_exec_rows(
@@ -5238,8 +5237,8 @@ fn fts_uncommitted_changes_are_connection_isolated() {
 
 /// The searcher cache is keyed by the visible segment set, so any number of
 /// connections reading the same committed index share one entry — the
-/// per-connection cache ceiling of the v1 design is gone — and the byte
-/// cache stays within its aggregate budget.
+/// per-connection cache ceiling of the v1 design is gone — and the
+/// database's FTS cache stays within its limit.
 #[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
 #[test]
 fn fts_read_cache_is_shared_across_connections_and_bounded() {
@@ -5283,13 +5282,12 @@ fn fts_read_cache_is_shared_across_connections_and_bounded() {
             Some(1),
             "every reader of one segment set must share one cached searcher (round {round})"
         );
-        // The probe attachment is fresh (its own byte cache), so the first
-        // reader loads the one segment; every later reader is served from
-        // the shared cache.
+        // The probe attachment uses the database's FTS cache, which holds
+        // the segment that the INSERT wrote, so no reader loads it.
         assert_eq!(
             stats.full_snapshot_loads,
-            Some(1),
-            "only the first reader may load segment bytes (round {round})"
+            Some(0),
+            "no reader may load segment bytes (round {round})"
         );
         if round > 0 {
             assert!(

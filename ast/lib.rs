@@ -2492,6 +2492,9 @@ pub enum PragmaName {
     /// flush may leave behind before the write path merges them. 0 disables
     /// write-path merging.
     FtsMergeThreshold,
+    /// Sets or queries the most bytes of FTS index segments that a database
+    /// keeps in memory between statements. 0 keeps none.
+    FtsCacheSize,
     /// List all available types (built-in and custom)
     ListTypes,
     /// Deprecated no-op: control whether callback is invoked for empty result sets

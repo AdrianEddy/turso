@@ -5,7 +5,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Arc;
 use turso_core::alloc::{AllocError, ApiAllocator, DynAllocator, Global, Layout};
-use turso_core::index_method::fts::set_fts_retained_cache_bytes_for_test;
 use turso_core::{
     ConnectOpts, Connection, Database, DatabaseAllocators, DatabaseOpts, LimboError, MemoryIO,
     OpenOptions, SessionRole, Value,
@@ -16,7 +15,6 @@ use turso_sqlite::SqliteDialect;
 fn database_fts_build_and_merge_use_only_the_fts_allocator() {
     // The FTS cache keeps segment data between statements; with no cache,
     // every statement must free all that it allocated.
-    set_fts_retained_cache_bytes_for_test(Some(0));
     let allocations = Arc::new(AtomicUsize::new(0));
     let deallocations = Arc::new(AtomicUsize::new(0));
     let mv_allocations = Arc::new(AtomicUsize::new(0));
@@ -41,6 +39,7 @@ fn database_fts_build_and_merge_use_only_the_fts_allocator() {
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
+    conn.execute("PRAGMA fts_cache_size = 0").unwrap();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();
     conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
@@ -62,7 +61,6 @@ fn database_fts_build_and_merge_use_only_the_fts_allocator() {
         assert_eq!(mv_allocations.load(Ordering::Relaxed), 0, "{sql}");
     }
     assert_fts_rows(&conn, &[7, 19]);
-    set_fts_retained_cache_bytes_for_test(None);
 }
 
 #[test]

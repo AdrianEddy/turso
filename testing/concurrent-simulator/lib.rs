@@ -910,8 +910,6 @@ impl Whopper {
             return Ok(StepResult::Ok);
         }
 
-        let _cache_override =
-            fts::FtsCacheOverride::new(self.fts_profile == Some(fts::FtsProfile::Snapshots));
         let fiber_idx = self.current_step % self.context.fibers.len();
         self.perform_work(fiber_idx)?;
         self.io.step()?;
@@ -1761,6 +1759,16 @@ impl Whopper {
                 chaotic_workload: None,
                 last_chaotic_result: None,
             });
+        }
+
+        // The snapshot workload checks that every FTS read sees its own
+        // snapshot. With no FTS cache, every read loads its segments from
+        // storage, so a cached segment or searcher cannot hide a read of
+        // another snapshot.
+        if self.fts_profile == Some(fts::FtsProfile::Snapshots) {
+            self.context.fibers[0]
+                .connection
+                .execute("PRAGMA fts_cache_size = 0")?;
         }
 
         Ok(())

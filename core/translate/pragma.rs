@@ -739,6 +739,20 @@ fn update_pragma(
             connection.set_fts_merge_threshold(threshold);
             Ok(TransactionMode::None)
         }
+        PragmaName::FtsCacheSize => {
+            let bytes = match parse_signed_number(&value)? {
+                Value::Numeric(Numeric::Integer(bytes)) if bytes >= 0 => bytes,
+                _ => bail_parse_error!("fts_cache_size must be 0 or a positive number of bytes"),
+            };
+            // On a 32-bit target, a limit past the address space keeps all.
+            let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+            // Lowering the limit removes cached entries now.
+            fts_cache(&connection, database_id)?.set_limit(bytes);
+            // The limit is set and read when a statement is prepared, so the
+            // statements prepared before must be prepared again.
+            connection.bump_prepare_context_generation();
+            Ok(TransactionMode::None)
+        }
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
                 let enabled = parse_pragma_enabled(&value);
@@ -1795,6 +1809,14 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
+        PragmaName::FtsCacheSize => {
+            let bytes = fts_cache(&connection, database_id)?.limit();
+            let register = program.alloc_register();
+            program.emit_int(i64::try_from(bytes).unwrap_or(i64::MAX), register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
         PragmaName::ForeignKeys => {
             let enabled = connection.foreign_keys_enabled();
             let register = program.alloc_register();
@@ -2189,4 +2211,21 @@ fn update_page_size(
 ) -> crate::Result<()> {
     connection.reset_page_size(database_id, page_size)?;
     Ok(())
+}
+
+/// The FTS cache of database `database_id`. Like SQLite, which opens the
+/// temporary database for any pragma that names it, naming `temp` creates
+/// the temporary database first, so the limit is its own and not the main
+/// database's.
+fn fts_cache(
+    connection: &crate::Connection,
+    database_id: usize,
+) -> crate::Result<Arc<crate::index_method::FtsCache>> {
+    if database_id == crate::TEMP_DB_ID {
+        connection.ensure_temp_database()?;
+    }
+    Ok(connection
+        .get_source_database(database_id)
+        .fts_cache
+        .clone())
 }

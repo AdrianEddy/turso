@@ -901,6 +901,10 @@ pub struct Database<
     dialect: Arc<dyn Dialect>,
     pub(crate) opts: DatabaseOpts,
     pub(crate) n_connections: AtomicUsize,
+    /// The FTS segments and searchers that this database keeps between
+    /// statements for all its connections and FTS indexes, within
+    /// `PRAGMA fts_cache_size`.
+    pub(crate) fts_cache: Arc<crate::index_method::FtsCache>,
     /// Process-unique id minted at construction. Unlike the `Arc`'s heap
     /// address, this can never repeat within a process, so detach/reattach
     /// and close/reopen produce distinguishable values.
@@ -1073,6 +1077,9 @@ impl Database {
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
+            fts_cache: Arc::new(crate::index_method::FtsCache::new(
+                crate::index_method::DEFAULT_FTS_CACHE_SIZE,
+            )),
             incarnation: {
                 // Deliberately std, not crate::sync: this static outlives a
                 // shuttle test execution, and a shuttle-tracked atomic that

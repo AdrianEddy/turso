@@ -223,3 +223,362 @@ fn fts_match_with_escape_is_an_error() {
         );
     }
 }
+
+/// `PRAGMA fts_cache_size` is a setting of the database that every connection shares. It limits
+/// the bytes of the segments that all FTS indexes of the database keep between statements. A
+/// searcher stays cached only together with all its segments, so an index larger than the limit
+/// is read from storage again by each query, with the same results.
+#[cfg(feature = "test_helper")]
+#[test]
+fn fts_cache_size_bounds_retained_bytes() {
+    let tmp_db = crate::common::TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    table_in_segments(&conn, "docs", 4);
+    table_in_segments(&conn, "notes", 2);
+    let docs = fts_attachment(&conn, "docs");
+    let notes = fts_attachment(&conn, "notes");
+    assert_eq!(
+        collected(&other, "PRAGMA fts_cache_size"),
+        vec![vec![Value::from_i64(192 * 1024 * 1024)]]
+    );
+    assert!(other.execute("PRAGMA fts_cache_size = -1").is_err());
+
+    // A statement prepared before the connection set the limit is prepared again when it runs:
+    // it reads the current limit, and sets its own again.
+    {
+        let mut read = other.prepare("PRAGMA fts_cache_size").unwrap();
+        let mut set = other.prepare("PRAGMA fts_cache_size = 1000").unwrap();
+        other.execute("PRAGMA fts_cache_size = 2000").unwrap();
+        assert_eq!(
+            read.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(2000)]]
+        );
+        set.run_ignore_rows().unwrap();
+        read.reset().unwrap();
+        assert_eq!(
+            read.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1000)]]
+        );
+    }
+
+    // Empty the cache, then read each index once: the cache keeps both.
+    other.execute("PRAGMA fts_cache_size = 0").unwrap();
+    other.execute("PRAGMA fts_cache_size = 201326592").unwrap();
+    assert_eq!(count_matches(&conn, "docs"), 400);
+    let docs_bytes = cache_stats(&docs).cached_bytes.unwrap();
+    assert_eq!(count_matches(&conn, "notes"), 200);
+    let notes_bytes = cache_stats(&notes).cached_bytes.unwrap() - docs_bytes;
+    assert!(docs_bytes > notes_bytes && notes_bytes > 0);
+
+    // Room for either index but not for both: each query keeps the index it read, within the
+    // limit, and removes the other one's searcher.
+    let limit = docs_bytes + notes_bytes / 2;
+    other
+        .execute(format!("PRAGMA fts_cache_size = {limit}"))
+        .unwrap();
+    assert_eq!(
+        collected(&conn, "PRAGMA fts_cache_size"),
+        vec![vec![Value::from_i64(limit as i64)]]
+    );
+    for _ in 0..2 {
+        for (table, attachment, other_attachment, rows) in
+            [("docs", &docs, &notes, 400), ("notes", &notes, &docs, 200)]
+        {
+            assert_eq!(count_matches(&conn, table), rows);
+            let stats = cache_stats(attachment);
+            assert!(stats.cached_bytes.unwrap() <= limit, "{table}");
+            assert_eq!(stats.cached_connection_count, Some(1), "{table}");
+            assert_eq!(
+                cache_stats(other_attachment).cached_connection_count,
+                Some(0),
+                "{table}"
+            );
+        }
+    }
+
+    // Too small for one index: no searcher is cached, and each query loads segments again.
+    let limit = docs_bytes - 1;
+    other
+        .execute(format!("PRAGMA fts_cache_size = {limit}"))
+        .unwrap();
+    let before = cache_stats(&docs);
+    for _ in 0..3 {
+        assert_eq!(count_matches(&conn, "docs"), 400);
+    }
+    let after = cache_stats(&docs);
+    assert!(after.cached_bytes.unwrap() <= limit);
+    assert_eq!(after.cached_connection_count, Some(0));
+    assert!(
+        after.cache_admission_rejections.unwrap() >= before.cache_admission_rejections.unwrap() + 3
+    );
+    assert!(after.full_snapshot_loads.unwrap() >= before.full_snapshot_loads.unwrap() + 3);
+
+    // 0 keeps nothing, for every connection, new ones included.
+    other.execute("PRAGMA fts_cache_size = 0").unwrap();
+    assert_eq!(count_matches(&conn, "docs"), 400);
+    assert_eq!(count_matches(&conn, "notes"), 200);
+    let stats = cache_stats(&docs);
+    assert_eq!(stats.cached_bytes, Some(0));
+    assert_eq!(stats.cached_connection_count, Some(0));
+    assert_eq!(cache_stats(&notes).cached_connection_count, Some(0));
+    assert_eq!(
+        collected(&tmp_db.connect_limbo(), "PRAGMA fts_cache_size"),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// `PRAGMA schema.fts_cache_size` reads and sets the limit of the named database: each database
+/// has its own. Naming `temp` creates the temporary database of the connection first, as SQLite
+/// opens it for any pragma that names it, so the limit is the one that its FTS indexes use, and
+/// the main database keeps its own.
+#[cfg(feature = "test_helper")]
+#[test]
+fn fts_cache_size_belongs_to_the_named_database() {
+    let tmp_db = crate::common::TempDatabase::builder()
+        .with_opts(
+            turso_core::DatabaseOpts::new()
+                .with_index_method(true)
+                .with_attach(true),
+        )
+        .build();
+    let conn = tmp_db.connect_limbo();
+    let limit = |bytes: i64| vec![vec![Value::from_i64(bytes)]];
+    let default = limit(192 * 1024 * 1024);
+
+    assert!(!conn.has_temp_database());
+    conn.execute("PRAGMA temp.fts_cache_size = 0").unwrap();
+    assert!(conn.has_temp_database());
+    assert_eq!(collected(&conn, "PRAGMA fts_cache_size"), default);
+    assert_eq!(collected(&conn, "PRAGMA temp.fts_cache_size"), limit(0));
+    assert_eq!(
+        collected(&conn, "SELECT * FROM pragma_fts_cache_size('temp')"),
+        limit(0)
+    );
+
+    // An FTS index of the temporary database keeps nothing in its cache.
+    conn.execute("CREATE TEMP TABLE scratch(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX temp.scratch_fts ON scratch USING fts(body)")
+        .unwrap();
+    conn.execute("INSERT INTO scratch VALUES (1, 'common word')")
+        .unwrap();
+    assert_eq!(count_matches(&conn, "scratch"), 1);
+    assert_eq!(
+        cache_stats(&temp_fts_attachment(&conn, "scratch")).cached_bytes,
+        Some(0)
+    );
+
+    conn.execute("ATTACH ':memory:' AS aux").unwrap();
+    conn.execute("PRAGMA aux.fts_cache_size = 1000").unwrap();
+    assert_eq!(collected(&conn, "PRAGMA aux.fts_cache_size"), limit(1000));
+    assert_eq!(
+        collected(&conn, "SELECT * FROM pragma_fts_cache_size('aux')"),
+        limit(1000)
+    );
+    assert_eq!(collected(&conn, "PRAGMA main.fts_cache_size"), default);
+    assert_eq!(collected(&conn, "PRAGMA temp.fts_cache_size"), limit(0));
+}
+
+/// `DROP INDEX` removes the segments and searchers of the dropped index from the database's FTS
+/// cache, and keeps those of the other indexes.
+#[cfg(feature = "test_helper")]
+#[test]
+fn fts_drop_index_keeps_other_indexes_cached() {
+    let tmp_db = crate::common::TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    table_in_segments(&conn, "docs", 2);
+    table_in_segments(&conn, "notes", 2);
+    let docs = fts_attachment(&conn, "docs");
+    let notes = fts_attachment(&conn, "notes");
+    // Empty what the inserts cached, then read each index once.
+    conn.execute("PRAGMA fts_cache_size = 0").unwrap();
+    conn.execute("PRAGMA fts_cache_size = 201326592").unwrap();
+    assert_eq!(count_matches(&conn, "docs"), 200);
+    let docs_bytes = cache_stats(&docs).cached_bytes.unwrap();
+    assert_eq!(count_matches(&conn, "notes"), 200);
+    assert!(cache_stats(&notes).cached_bytes.unwrap() > docs_bytes);
+
+    conn.execute("DROP INDEX notes_fts").unwrap();
+    let stats = cache_stats(&docs);
+    assert_eq!(stats.cached_bytes, Some(docs_bytes));
+    assert_eq!(stats.cached_connection_count, Some(1));
+    assert_eq!(cache_stats(&notes).cached_connection_count, Some(0));
+    // The other index is still warm: its next query loads nothing.
+    assert_eq!(count_matches(&conn, "docs"), 200);
+    assert_eq!(
+        cache_stats(&docs).full_snapshot_loads,
+        stats.full_snapshot_loads
+    );
+}
+
+/// `ALTER TABLE ... RENAME COLUMN` replaces the attachment of an FTS index, and the new attachment
+/// keeps the cached segments of the index: its first query loads none, and `DROP INDEX` through
+/// it removes them even before a query opens it.
+#[cfg(feature = "test_helper")]
+#[test]
+fn fts_rename_column_keeps_the_index_cached() {
+    let tmp_db = crate::common::TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    table_in_segments(&conn, "docs", 2);
+    table_in_segments(&conn, "notes", 2);
+    conn.execute("PRAGMA fts_cache_size = 0").unwrap();
+    conn.execute("PRAGMA fts_cache_size = 201326592").unwrap();
+    assert_eq!(count_matches(&conn, "docs"), 200);
+    let docs_bytes = cache_stats(&fts_attachment(&conn, "docs"))
+        .cached_bytes
+        .unwrap();
+    assert_eq!(count_matches(&conn, "notes"), 200);
+    let all_bytes = cache_stats(&fts_attachment(&conn, "notes"))
+        .cached_bytes
+        .unwrap();
+
+    conn.execute("ALTER TABLE docs RENAME COLUMN body TO content")
+        .unwrap();
+    conn.execute("ALTER TABLE notes RENAME COLUMN body TO content")
+        .unwrap();
+    let docs = fts_attachment(&conn, "docs");
+    let notes = fts_attachment(&conn, "notes");
+    assert_eq!(cache_stats(&docs).cached_bytes, Some(all_bytes));
+    assert_eq!(
+        collected(
+            &conn,
+            "SELECT count(*) FROM docs WHERE fts_match(content, 'common')"
+        ),
+        vec![vec![Value::from_i64(200)]]
+    );
+    let stats = cache_stats(&docs);
+    assert_eq!(stats.full_snapshot_loads, Some(0));
+    assert_eq!(stats.cached_bytes, Some(all_bytes));
+
+    assert_eq!(cache_stats(&notes).cached_connection_count, Some(0));
+    conn.execute("DROP INDEX notes_fts").unwrap();
+    assert_eq!(cache_stats(&docs).cached_bytes, Some(docs_bytes));
+}
+
+/// Lowering `PRAGMA fts_cache_size` removes cached searchers and segments at once, before any
+/// query of the index, and 0 removes everything. Raising it loads nothing.
+#[cfg(feature = "test_helper")]
+#[test]
+fn fts_cache_size_lowering_trims_now() {
+    let tmp_db = crate::common::TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
+    table_in_segments(&conn, "docs", 4);
+    let docs = fts_attachment(&conn, "docs");
+    assert_eq!(count_matches(&conn, "docs"), 400);
+    let stats = cache_stats(&docs);
+    let all_bytes = stats.cached_bytes.unwrap();
+    assert_eq!(stats.cached_connection_count, Some(1));
+
+    // The searcher needs every segment, which no longer fit; the segments that fit stay.
+    let limit = all_bytes / 2;
+    other
+        .execute(format!("PRAGMA fts_cache_size = {limit}"))
+        .unwrap();
+    let stats = cache_stats(&docs);
+    assert_eq!(stats.cached_connection_count, Some(0));
+    assert!(stats.cached_bytes.unwrap() <= limit);
+    assert!(stats.cached_bytes.unwrap() > 0);
+
+    other.execute("PRAGMA fts_cache_size = 0").unwrap();
+    let stats = cache_stats(&docs);
+    assert_eq!(stats.cached_bytes, Some(0));
+    assert_eq!(stats.cached_connection_count, Some(0));
+
+    other.execute("PRAGMA fts_cache_size = 201326592").unwrap();
+    assert_eq!(cache_stats(&docs).cached_bytes, Some(0));
+    assert_eq!(count_matches(&conn, "docs"), 400);
+    let stats = cache_stats(&docs);
+    assert!(stats.cached_bytes.unwrap() > 0);
+    assert_eq!(stats.cached_connection_count, Some(1));
+}
+
+/// Creates `table` with an FTS index on `body`, and fills it with `segments` statements of 100
+/// documents that each contain 'common'. Each statement writes one segment, unless a merge of
+/// the write path combines them.
+#[cfg(feature = "test_helper")]
+fn table_in_segments(conn: &Arc<Connection>, table: &str, segments: i64) {
+    conn.execute(format!(
+        "CREATE TABLE {table}(id INTEGER PRIMARY KEY, body TEXT)"
+    ))
+    .unwrap();
+    conn.execute(format!(
+        "CREATE INDEX {table}_fts ON {table} USING fts(body)"
+    ))
+    .unwrap();
+    for segment in 0..segments {
+        let rows: Vec<String> = (0..100)
+            .map(|offset| {
+                let id = segment * 100 + offset;
+                format!("({id}, 'common word{id} in {table} number {offset}')")
+            })
+            .collect();
+        conn.execute(format!("INSERT INTO {table} VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "test_helper")]
+fn count_matches(conn: &Arc<Connection>, table: &str) -> i64 {
+    let rows = collected(
+        conn,
+        &format!("SELECT count(*) FROM {table} WHERE fts_match(body, 'common')"),
+    );
+    rows[0][0].as_int().unwrap()
+}
+
+/// The FTS attachment of `{table}_fts` in the schema of `conn`.
+#[cfg(feature = "test_helper")]
+fn fts_attachment(
+    conn: &Arc<Connection>,
+    table: &str,
+) -> Arc<dyn turso_core::index_method::IndexMethodAttachment> {
+    conn.with_schema_mut(|schema| {
+        schema
+            .get_index(
+                turso_core::NamespaceId::ROOT,
+                table,
+                &format!("{table}_fts"),
+            )
+            .and_then(|index| index.index_method.clone())
+    })
+    .unwrap()
+    .expect("the FTS index must exist")
+}
+
+/// The FTS attachment of `{table}_fts` in the temporary database of `conn`.
+#[cfg(feature = "test_helper")]
+fn temp_fts_attachment(
+    conn: &Arc<Connection>,
+    table: &str,
+) -> Arc<dyn turso_core::index_method::IndexMethodAttachment> {
+    conn.with_schema(turso_core::TEMP_DB_ID, |schema| {
+        schema
+            .get_index(
+                turso_core::NamespaceId::ROOT,
+                table,
+                &format!("{table}_fts"),
+            )
+            .and_then(|index| index.index_method.clone())
+    })
+    .expect("the FTS index must exist")
+}
+
+/// The statistics of a cursor that is not opened, so reading them loads nothing into the cache.
+#[cfg(feature = "test_helper")]
+fn cache_stats(
+    attachment: &Arc<dyn turso_core::index_method::IndexMethodAttachment>,
+) -> turso_core::index_method::IndexMethodTestStats {
+    attachment.init().unwrap().test_stats().unwrap().unwrap()
+}
