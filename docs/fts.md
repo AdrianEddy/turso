@@ -279,12 +279,62 @@ The query string passed to `fts_match`/`fts_score` supports Tantivy's QueryParse
 | AND operator | `database AND sql` | Match documents with both terms |
 | NOT operator | `database NOT nosql` | Match "database" but exclude "nosql" |
 | Phrase search | `"full text search"` | Match exact phrase |
-| Prefix search | `data*` | Match terms starting with "data" |
+| Prefix search | `title:[data TO datb}` | Match documents with a word in `title` that starts with "data" (see [Prefix Search](#prefix-search)) |
+| Term range | `title:[a TO c}` | Match documents with a word in `title` from "a" up to, but not including, "c": `[`/`]` include the bound, `{`/`}` exclude it, `*` leaves it open |
+| Phrase prefix | `"full text sea"*` | Match the phrase whose last word starts with "sea"; in each segment the last word expands only to the first 50 words that start with "sea", in sorted order, and a phrase that ends in a later one does not match, with no error |
 | Column filter | `title:database` | Match "database" only in title field |
 | Boosting | `title:database^2 body:database` | Boost title matches |
 | Rowid range | `rowid:[100 TO 200}`, `rowid:<100` | Match rows by rowid: `[`/`]` include the bound, `{`/`}` exclude it, `*` leaves it open |
 
 This syntax can be improved on in the future, and maybe eventually we can support some fancy elasticsearch/paradeDB syntax.
+
+### Prefix Search
+
+A term range on a column matches the words that start with a prefix, because
+the terms of a column are sorted: `title:[data TO datb}` matches `data`,
+`database`, `datasets` and every other word in `title` that starts with
+`data`, and no other word.
+
+- A range names its column, and one range searches one column:
+  `[data TO datb}` alone is an error. To search several columns, give each its
+  own range: `title:[data TO datb} body:[data TO datb}`.
+- Write the bounds without quotes. A bound runs up to the next whitespace, `]`
+  or `}`, and quotes are part of it: `default`, `en_stem` and `simple` drop
+  them, but `whitespace` and `raw` keep them in the term, so
+  `title:["data" TO "datb"}` misses every word that does not itself start with
+  a quote.
+- The column's tokenizer analyzes each bound as it analyzes the text, and a
+  bound that does not come out as exactly one word, such as `pre-fix`, is an
+  error.
+- It is the analyzed bounds that must delimit the prefix: the lower bound must
+  come out as the prefix in its indexed form, and the upper bound as that
+  prefix with its last character replaced by the next character that a word of
+  the column can hold.
+  - `simple` keeps letters and digits as written: after `z` comes `ª`
+    (`title:[jaz TO jaª}`), after `9` comes `A`, and after `Z` comes `a`.
+  - `default` keeps letters and digits and lowercases them: write the prefix
+    in lowercase, and skip the letters that lowercasing changes. After `z`
+    comes `ª` and after `9` comes `a`. After `ƀ` comes `ƃ`, not `Ɓ`, which
+    lowercases to `ɓ`, so `title:[aƀ TO aƁ}` would also match `aƃ`.
+  - `whitespace` and `raw` keep a bound as written, so the next character is
+    the next code point: after `z` comes `{`, and after `ą` comes `Ć`
+    (`title:[pocią TO pociĆ}`). Put a `\` before a whitespace character, `]`,
+    `}` or `\` in a bound: after `|` comes `}`, written `\}`.
+- With `en_stem` a term range is not a prefix search: the index holds stems,
+  and the bounds are stemmed too. `title:[runn TO runo}` misses `running`
+  (indexed as `run`), `title:[user TO uses}` matches nothing (`uses` stems to
+  `use`), and `title:[running TO runninh}` starts at `run`, so it also matches
+  `runs`.
+- Nor is it one on an `ngram` column, whose terms are n-grams rather than
+  words: a bound as long as the shortest n-gram (2 characters by default)
+  matches those characters anywhere in a word, and a bound of any other length
+  is an error.
+- Every match of a range has the same score. To rank the exact word above the
+  longer ones, add it with a boost: `title:data^2 title:[data TO datb}`.
+
+A `*` after one word is not a prefix operator: with `default`, `data*` matches
+the word `data` (the tokenizer drops the `*`), and `"data"*` is an error,
+because a phrase prefix needs at least two words.
 
 ### DML Operations
 
@@ -482,6 +532,7 @@ The FTS implementation has some known limitations that may be addressed in futur
 | No automatic segment merging | Uses `NoMergePolicy` - use `OPTIMIZE INDEX` for manual segment merging |
 | No read-your-writes in transaction | FTS changes within a transaction aren't visible to queries until COMMIT |
 | No MATCH operator syntax | Must use `fts_match()` function instead of `WHERE table MATCH 'query'` |
+| No `*` prefix operator for one word | Use a term range such as `title:[data TO datb}` (see [Prefix Search](#prefix-search)) |
 
 **Note on transactions:** ROLLBACK works correctly - FTS data is stored in BTrees that participate in the same WAL transaction as table data. When a transaction is rolled back, both table changes and FTS index changes are discarded together.
 
@@ -495,7 +546,7 @@ The FTS implementation has some known limitations that may be addressed in futur
 | Snippets | `snippet(t, ...)` | Not implemented |
 | Boolean operators | AND, OR, NOT | AND, OR, NOT ✓ |
 | Phrase search | `"exact phrase"` | `"exact phrase"` ✓ |
-| Prefix search | `word*` | `word*` ✓ |
+| Prefix search | `word*` | `col:[word TO wore}` ✓ |
 | Column filter | `col:term` | `col:term` ✓ |
 | Tokenizers | unicode61, ascii, porter | default, en_stem, raw, simple, whitespace, ngram ✓ |
 | External content | contentless tables | Not supported |
