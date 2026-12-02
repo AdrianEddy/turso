@@ -408,6 +408,10 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
             captured.insert(index, expr.clone());
             Some(captured)
         }
+        // `rowid` and a rowid alias column (`id INTEGER PRIMARY KEY`) are the same value.
+        (pattern, query) if rowid_table(pattern).is_some_and(|t| rowid_table(query) == Some(t)) => {
+            Some(captured)
+        }
         (
             Expr::Id(_) | Expr::Name(_) | Expr::Column { .. },
             Expr::Id(_) | Expr::Name(_) | Expr::Column { .. },
@@ -419,6 +423,19 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
             }
         }
         (_, _) => None,
+    }
+}
+
+/// Returns the table whose rowid `expr` reads, if `expr` is `rowid` or a rowid alias column.
+fn rowid_table(expr: &Expr) -> Option<ast::TableInternalId> {
+    match expr {
+        Expr::RowId { table, .. }
+        | Expr::Column {
+            table,
+            is_rowid_alias: true,
+            ..
+        } => Some(*table),
+        _ => None,
     }
 }
 

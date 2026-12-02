@@ -16,7 +16,7 @@ use crate::dialect::ClauseKind;
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
-use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::translate::planner::{parse_row_id, table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
 use crate::translate::stmt_journal::{any_effective_replace, update_checks_fks};
 use crate::{
@@ -400,6 +400,17 @@ fn try_match_index_method_pattern(
         }
     }
     for column in pattern.order_by.iter_mut() {
+        // A pattern that orders by `rowid` returns its rows in rowid order. Bind the name to the
+        // rowid even when the table has an ordinary column of that name, so that a query that
+        // orders by that column does not match the pattern.
+        if let ast::Expr::Id(name) = column.expr.as_ref() {
+            if let Ok(Some(rowid)) =
+                parse_row_id(&normalize_ident(name.as_str()), table.internal_id, || false)
+            {
+                *column.expr = rowid;
+                continue;
+            }
+        }
         // The same rules as bind_sort_term.
         let is_name = sort_term_is_name(&column.expr, resolver);
         let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &result_columns);
