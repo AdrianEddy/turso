@@ -15,3 +15,17 @@ test matview-integrity-check-dbsp-index {
 expect {
     ok
 }
+
+# A materialized view keeps its rows in a B-tree, so a check of the view checks
+# that B-tree and its rows, as for a table
+test matview-integrity-check-table-argument {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, val TEXT);
+    INSERT INTO t1 VALUES (1, 'a'), (2, 'b'), (3, 'c');
+    CREATE MATERIALIZED VIEW v AS SELECT id, val FROM t1;
+    PRAGMA integrity_check(v);
+    PRAGMA quick_check(v);
+}
+expect {
+    ok
+    ok
+}

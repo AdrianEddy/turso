@@ -668,26 +668,53 @@ PRAGMA fts_cache_size = -1;          -- error: must be 0 or a positive number of
 
 ### integrity_check
 
-Performs a thorough integrity check of the entire database.
+Performs a thorough integrity check of the database.
 
 ```sql
 PRAGMA integrity_check;
 -- ok
 
 PRAGMA integrity_check(N);    -- report at most N errors (100 if N is 0)
+PRAGMA integrity_check(t1);   -- check only table t1 and its indexes
+PRAGMA aux.integrity_check;   -- check the database attached as aux
 ```
 
-Returns `ok` if no problems are found, otherwise returns one row per error.
+Returns `ok` if no problems are found, otherwise returns one row per error. At most 100
+errors are reported unless `N` sets another limit.
+
+With a table name, only that table and its indexes are checked, as in SQLite's partial
+integrity check. The indexes include the backing B-trees of custom index methods, also
+those of the internal tables that a method such as `fts` keeps its data in. The pages of
+the other tables are not read, so a partial check cannot report pages that no table uses
+or pages that two tables share, and it checks the freelist only when the table is
+`sqlite_schema`. A decimal or `0x` hexadecimal number up to 2147483647 is an error limit
+even when a table has that name; quote the name to check such a table, as in
+`PRAGMA integrity_check('2')`. As in SQLite, the number is read without its sign and up to
+its first character that is not a digit, so `-2` and `2.5` are 2, and a larger number, or
+one that does not start with a digit, names a table. Without a schema name, the table is
+looked up as a query looks it up, and the check reads the database that has it. A view or
+a virtual table has no B-tree, so its check returns `ok`.
 
 For custom index methods, this checks the structure of their backing B-trees.
 It does not compare their custom records with table rows as it does for ordinary indexes.
 
+<Warning>
+Without a schema name and without a table name, SQLite checks every database of the
+connection, while Turso checks the main database only. Name the schema, as in
+`PRAGMA aux.integrity_check`, to check another database. This matches the `Partial` entries
+for `PRAGMA integrity_check` and `PRAGMA quick_check` in `COMPAT.md`.
+</Warning>
+
 ### quick_check
 
-Performs a faster but less thorough integrity check than `integrity_check`.
+Performs a faster but less thorough integrity check than `integrity_check`. It does not
+check that each row has its entries in the indexes of its table, or that a `UNIQUE` index
+has no duplicate entries. It takes the same arguments as `integrity_check`.
 
 ```sql
 PRAGMA quick_check;
+PRAGMA quick_check(N);
+PRAGMA quick_check(t1);
 ```
 
 ## Debugging

@@ -153,7 +153,7 @@ use super::{
     },
     insn::{
         AddSequenceData, AggStepData, ArrayEncodeData, ArrayEncodeTarget, ClearBtreeCount, Cookie,
-        IntegrityCkData, IvmSumKind, RegisterOrLiteral, SorterOpenData,
+        IntegrityCkCoverage, IntegrityCkData, IvmSumKind, RegisterOrLiteral, SorterOpenData,
     },
     CommitState,
 };
@@ -16724,8 +16724,13 @@ pub fn op_integrity_check(
         max_errors,
         roots,
         dropped_roots,
+        coverage,
         message_register,
     } = data.as_ref();
+    let check_freelist = matches!(
+        coverage,
+        IntegrityCkCoverage::Full | IntegrityCkCoverage::PartialWithFreelist
+    );
 
     let mv_store = connection.mv_store_for_db(*db);
     // Use the correct pager for the target database (main or attached)
@@ -16754,7 +16759,7 @@ pub fn op_integrity_check(
             let mut integrity_check_state = IntegrityCheckState::new(db_size as usize);
             let mut current_root_idx = 0;
 
-            if freelist_trunk_page > 0 {
+            if check_freelist && freelist_trunk_page > 0 {
                 let expected_freelist_count = return_if_io!(
                     state,
                     with_header(
@@ -16857,7 +16862,20 @@ pub fn op_integrity_check(
             #[cfg(not(feature = "autovacuum"))]
             let skip_page_never_used = false;
 
-            if !skip_page_never_used {
+            if *coverage != IntegrityCkCoverage::Full {
+                // A page that no listed B-tree uses can belong to a B-tree that is not
+                // listed, so it is not reported. A listed B-tree that uses the pending byte
+                // page still is: SQLite counts that page as used before it walks the B-trees.
+                let pending_byte_page = target_pager.pending_byte_page_id().map(i64::from);
+                if let Some(page_id) = pending_byte_page
+                    .filter(|page_id| integrity_check_state.page_reference.contains_key(page_id))
+                {
+                    crate::with_btree_allocation_site!(
+                        IntegrityCheck,
+                        errors.try_push(IntegrityCheckError::PendingBytePageUsed { page_id })
+                    )?;
+                }
+            } else if !skip_page_never_used {
                 for page_number in 2..=integrity_check_state.db_size {
                     if !integrity_check_state
                         .page_reference

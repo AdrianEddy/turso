@@ -338,7 +338,24 @@ pub struct IntegrityCkData {
     pub max_errors: usize,
     pub roots: Vec<i64>,
     pub dropped_roots: Vec<i64>,
+    /// Whether `roots` lists every B-tree of the file or only some.
+    pub coverage: IntegrityCkCoverage,
     pub message_register: usize,
+}
+
+/// Which B-trees `IntegrityCkData::roots` lists, and so what else the check covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityCkCoverage {
+    /// Every B-tree of the file: the freelist is walked too, and a page that none of them uses
+    /// is reported.
+    Full,
+    /// Some B-trees, as for `PRAGMA integrity_check(<table>)`. A page that none of them uses
+    /// can belong to a B-tree that is not listed, so it is not reported, and the freelist is
+    /// not walked.
+    Partial,
+    /// As `Partial`, for a table whose root is page 1 (`sqlite_schema`): page 1's header holds
+    /// the start of the freelist, so the freelist is walked too, as in SQLite.
+    PartialWithFreelist,
 }
 
 /// Data for AddSequence instruction (boxed to keep Insn small).
@@ -2212,6 +2229,11 @@ pub enum Insn {
     ///
     /// In passive MVCC mode, `dropped_roots` lists checkpointed objects dropped before the next
     /// checkpoint; execute walks them after live roots and skips pages already accounted for.
+    ///
+    /// A partial check (`coverage`) walks only the listed B-trees: it does not report pages that
+    /// none of them uses, and it walks the freelist only for `sqlite_schema`. `EXPLAIN` shows
+    /// the coverage as P3: 0 for a full check, 1 for a partial one, 2 for one that walks the
+    /// freelist too.
     IntegrityCk {
         data: Box<IntegrityCkData>,
     },

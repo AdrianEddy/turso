@@ -55,3 +55,29 @@ expect {
     0|0|0
     ok
 }
+
+# A check of one table walks only that table's B-trees in the file, and t3 has
+# none there before the next checkpoint
+test mvcc-integrity-check-table-argument-skips-index-dropped-before-update {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t1(id INTEGER PRIMARY KEY, b TEXT);
+    CREATE INDEX i2 ON t1(b);
+    INSERT INTO t1 VALUES (480, 'y');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    CREATE TABLE t3(x UNIQUE);
+    INSERT INTO t3 VALUES (1);
+    BEGIN;
+    DROP INDEX i2;
+    UPDATE t1 SET b = 'q1' WHERE b = 'y';
+    PRAGMA integrity_check(t1);
+    PRAGMA quick_check(t1);
+    PRAGMA integrity_check(t3);
+    ROLLBACK;
+}
+expect {
+    mvcc
+    0|0|0
+    ok
+    ok
+    ok
+}

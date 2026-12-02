@@ -2500,3 +2500,296 @@ fn assert_statement_fails_without_panic(conn: &Arc<turso_core::Connection>, sql:
         Err(_) => panic!("{sql} panicked instead of returning an error on {what}"),
     }
 }
+
+// =============================================================================
+// PARTIAL INTEGRITY CHECK TESTS
+// =============================================================================
+
+/// `PRAGMA integrity_check(t1)` checks only t1 and its indexes. The problems
+/// of another table and the pages that no table uses are not reported.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_partial_integrity_check_ignores_other_tables(db: TempDatabase) {
+    let path = corrupt_the_second_of_two_tables(db);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    assert_that!(run_check(&conn, "integrity_check"))
+        .contains("idx_t2_name")
+        .contains("never used");
+    for pragma in [
+        "integrity_check(t1)",
+        "quick_check(t1)",
+        "integrity_check('t1')",
+        "integrity_check = \"T1\"",
+        "main.integrity_check(t1)",
+    ] {
+        assert_eq!(run_check(&conn, pragma), "ok", "PRAGMA {pragma}");
+    }
+}
+
+/// A partial check reports the problems of the table that it checks, in its
+/// B-trees and in its rows, but not the pages that no table uses.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_partial_integrity_check_reports_own_corruption(db: TempDatabase) {
+    let path = corrupt_the_second_of_two_tables(db);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let errors = run_check(&conn, "integrity_check(t2)");
+    assert_that!(errors.clone())
+        .contains("*** in database main ***")
+        .contains("fragmentation")
+        .contains("row 10 missing from index idx_t2_name")
+        .contains("wrong # of entries in index idx_t2_name");
+    assert!(!errors.contains("never used"), "{errors}");
+
+    // quick_check does not look up the rows of the table in its indexes.
+    let errors = run_check(&conn, "quick_check(t2)");
+    assert_that!(errors.clone())
+        .contains("*** in database main ***")
+        .contains("fragmentation")
+        .contains("wrong # of entries in index idx_t2_name");
+    assert!(!errors.contains("missing from index"), "{errors}");
+    assert!(!errors.contains("never used"), "{errors}");
+}
+
+/// A partial check reads the freelist only when it checks `sqlite_schema`, as
+/// in SQLite, and it never reports the pages that no table uses.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_partial_integrity_check_of_sqlite_schema_checks_freelist(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, data TEXT);")
+        .unwrap();
+    for i in 0..100 {
+        conn.execute(format!(
+            "INSERT INTO t1 VALUES ({i}, '{}');",
+            "x".repeat(100)
+        ))
+        .unwrap();
+    }
+    checkpoint_database(&conn);
+    conn.execute("DELETE FROM t1 WHERE id > 10;").unwrap();
+    checkpoint_database(&conn);
+    assert_eq!(run_check(&conn, "integrity_check"), "ok");
+    drop(conn);
+
+    // The header counts ten more free pages than the freelist holds.
+    {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db.path)
+            .unwrap();
+        let mut count = [0u8; 4];
+        file.seek(SeekFrom::Start(36)).unwrap();
+        file.read_exact(&mut count).unwrap();
+        let count = u32::from_be_bytes(count);
+        assert!(count > 0, "expected free pages after the DELETE");
+        file.seek(SeekFrom::Start(36)).unwrap();
+        file.write_all(&(count + 10).to_be_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+    add_unused_pages(&db.path, 3);
+
+    let db = TempDatabase::new_with_existent(&db.path);
+    let conn = db.connect_limbo();
+    assert_that!(run_check(&conn, "integrity_check"))
+        .contains("Freelist: size is")
+        .contains("never used");
+    for pragma in [
+        "integrity_check(sqlite_schema)",
+        "integrity_check(sqlite_master)",
+        "quick_check(sqlite_schema)",
+    ] {
+        let errors = run_check(&conn, pragma);
+        assert!(
+            errors.contains("Freelist: size is"),
+            "PRAGMA {pragma}: {errors}"
+        );
+        assert!(!errors.contains("never used"), "PRAGMA {pragma}: {errors}");
+    }
+    assert_eq!(run_check(&conn, "integrity_check(t1)"), "ok");
+}
+
+/// A number is still the most errors to report, also when a table has that
+/// name. As in SQLite's sqlite3GetInt32, it is read without its sign and up to
+/// its first character that is not a digit, and only up to 2147483647: a
+/// larger number, like a quoted number, names a table.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_integrity_check_numeric_argument_still_max_errors(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for table in ["2", "2147483648"] {
+        conn.execute(format!("CREATE TABLE \"{table}\"(x);"))
+            .unwrap();
+        conn.execute(format!("INSERT INTO \"{table}\" VALUES (1);"))
+            .unwrap();
+    }
+    checkpoint_database(&conn);
+    drop(conn);
+
+    add_unused_pages(&db.path, 5);
+
+    let db = TempDatabase::new_with_existent(&db.path);
+    let conn = db.connect_limbo();
+    for (pragma, reported) in [
+        ("integrity_check(2)", 2),
+        ("quick_check(2)", 2),
+        ("integrity_check = 4", 4),
+        ("integrity_check(10)", 5),
+        ("integrity_check(2147483647)", 5),
+        ("integrity_check(+2)", 2),
+        ("integrity_check(-2)", 2),
+        ("quick_check = -2", 2),
+        ("integrity_check(0x2)", 2),
+        ("integrity_check(2.9)", 2),
+        ("integrity_check(1e3)", 1),
+        ("integrity_check(0_3)", 3),
+    ] {
+        let errors = run_check(&conn, pragma);
+        assert_eq!(
+            errors.matches("never used").count(),
+            reported,
+            "PRAGMA {pragma}: {errors}"
+        );
+    }
+    for pragma in [
+        "integrity_check('2')",
+        "quick_check(\"2\")",
+        "integrity_check(2147483648)",
+    ] {
+        assert_eq!(run_check(&conn, pragma), "ok", "PRAGMA {pragma}");
+    }
+}
+
+/// A partial check finds its table by the root page of its B-tree. Under MVCC
+/// the B-tree pass reads the schema of the file, which still has the committed
+/// names of the tables that the transaction renamed, so a lookup by name there
+/// walked no B-tree for a renamed table, and the other table's B-trees after
+/// two tables swapped their names.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test(mvcc)]
+fn test_partial_integrity_check_of_tables_renamed_in_the_transaction(db: TempDatabase) {
+    let path = corrupt_the_second_of_two_tables(db);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    conn.execute("BEGIN;").unwrap();
+    conn.execute("ALTER TABLE t2 RENAME TO t3;").unwrap();
+    assert_that!(run_check(&conn, "integrity_check(t3)"))
+        .contains("fragmentation")
+        .contains("wrong # of entries in index idx_t2_name");
+    conn.execute("ROLLBACK;").unwrap();
+
+    conn.execute("BEGIN;").unwrap();
+    for sql in [
+        "ALTER TABLE t1 RENAME TO t;",
+        "ALTER TABLE t2 RENAME TO t1;",
+        "ALTER TABLE t RENAME TO t2;",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    assert_that!(run_check(&conn, "integrity_check(t1)"))
+        .contains("fragmentation")
+        .contains("wrong # of entries in index idx_t2_name");
+    assert_eq!(run_check(&conn, "integrity_check(t2)"), "ok");
+    conn.execute("ROLLBACK;").unwrap();
+}
+
+/// An index method such as `fts` keeps its data in internal tables of its own.
+/// They hold the B-trees of the index, so a check of the indexed table walks
+/// them too, and a check of another table does not.
+#[cfg(all(
+    feature = "fts",
+    not(target_family = "wasm"),
+    not(feature = "checksum")
+))]
+#[turso_macros::test]
+fn test_partial_integrity_check_walks_the_tables_of_an_fts_index(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body);")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'hello world'), (2, 'goodbye world');")
+        .unwrap();
+    conn.execute("CREATE TABLE t2(x);").unwrap();
+    checkpoint_database(&conn);
+    assert_eq!(run_check(&conn, "integrity_check"), "ok");
+    let rows: Vec<(i64,)> = conn.exec_rows(
+        "SELECT rootpage FROM sqlite_schema WHERE name = '__turso_internal_fts_dir_docs_fts'",
+    );
+    assert_eq!(rows.len(), 1, "expected the internal table of docs_fts");
+    let root_page = rows[0].0 as u64;
+    drop(conn);
+    let path = db.path.clone();
+    drop(db);
+
+    // Every B-tree page keeps its fragmented byte count at offset 7.
+    let mut page = read_page(&path, root_page);
+    page[7] = 50;
+    write_page(&path, root_page, &page);
+
+    let db = TempDatabase::new_with_existent_with_opts(
+        &path,
+        turso_core::DatabaseOpts::new().with_index_method(true),
+    );
+    let conn = db.connect_limbo();
+    for pragma in ["integrity_check(docs)", "quick_check(docs)"] {
+        assert_that!(run_check(&conn, pragma)).contains("fragmentation");
+    }
+    assert_eq!(run_check(&conn, "integrity_check(t2)"), "ok");
+}
+
+/// Creates t1 and t2, each with an index on `name`, closes the database and
+/// damages only t2: the fragmented byte count of its table page is wrong, and
+/// its index lost its last entry. The header also claims three pages that no
+/// table uses. Returns the path of the database.
+#[cfg(not(feature = "checksum"))]
+fn corrupt_the_second_of_two_tables(db: TempDatabase) -> std::path::PathBuf {
+    let conn = db.connect_limbo();
+    for table in ["t1", "t2"] {
+        conn.execute(format!(
+            "CREATE TABLE {table}(id INTEGER PRIMARY KEY, name TEXT);"
+        ))
+        .unwrap();
+        conn.execute(format!("CREATE INDEX idx_{table}_name ON {table}(name);"))
+            .unwrap();
+        for i in 0..10 {
+            conn.execute(format!("INSERT INTO {table} VALUES ({i}, 'name_{i:03}');"))
+                .unwrap();
+        }
+    }
+    checkpoint_database(&conn);
+    assert_eq!(run_check(&conn, "integrity_check"), "ok");
+    // Under MVCC the tables get their pages in the file at the checkpoint.
+    let root_page = |name: &str| -> u64 {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!(
+            "SELECT rootpage FROM sqlite_schema WHERE name = '{name}'"
+        ));
+        rows[0].0 as u64
+    };
+    let (table_root, index_root) = (root_page("t2"), root_page("idx_t2_name"));
+    drop(conn);
+    let path = db.path.clone();
+    drop(db);
+
+    // Ten rows fit in one page, so each root page is a leaf.
+    let mut table_page = read_page(&path, table_root);
+    assert_eq!(table_page[0], 0x0d, "expected a leaf table page");
+    table_page[7] = 50;
+    write_page(&path, table_root, &table_page);
+
+    let mut index_page = read_page(&path, index_root);
+    assert_eq!(index_page[0], 0x0a, "expected a leaf index page");
+    let cell_count = read_u16_be(&index_page, 3);
+    assert_eq!(cell_count, 10, "expected 10 index entries");
+    write_u16_be(&mut index_page, 3, cell_count - 1);
+    write_page(&path, index_root, &index_page);
+
+    add_unused_pages(&path, 3);
+    path
+}

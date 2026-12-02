@@ -127,6 +127,162 @@ expect {
     ok
 }
 
+# A table name checks only that table and its indexes, as SQLite's partial
+# integrity check does. The name can be quoted and in any case, and the
+# pragma can name its schema.
+test integrity-check-table-argument {
+    CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT UNIQUE, c NOT NULL CHECK(c > 0));
+    CREATE INDEX t1c ON t1(c);
+    CREATE TABLE t2(x);
+    INSERT INTO t1 VALUES (1, 'one', 1), (2, 'two', 2);
+    PRAGMA integrity_check(t1);
+    PRAGMA quick_check(t1);
+    PRAGMA integrity_check('t1');
+    PRAGMA integrity_check = "T1";
+    PRAGMA main.integrity_check(t2);
+}
+expect {
+    ok
+    ok
+    ok
+    ok
+    ok
+}
+
+# sqlite_schema and its aliases name the schema table. sqlite_temp_schema and
+# sqlite_temp_master name the schema table of temp, which exists without a temp
+# table too, and in temp every alias names that table
+test integrity-check-schema-table-argument {
+    CREATE TABLE t1(a);
+    PRAGMA integrity_check(sqlite_schema);
+    PRAGMA integrity_check(sqlite_master);
+    PRAGMA quick_check(SQLITE_SCHEMA);
+    PRAGMA integrity_check(sqlite_temp_schema);
+    PRAGMA temp.integrity_check(sqlite_master);
+}
+expect {
+    ok
+    ok
+    ok
+    ok
+    ok
+}
+
+# Outside temp, the names of the schema table of temp name no table
+test integrity-check-temp-schema-table-argument-in-main {
+    PRAGMA main.integrity_check(sqlite_temp_master);
+}
+expect error {
+    no such table: main\.sqlite_temp_master
+}
+
+# A view has no B-tree, so there is nothing to check
+test integrity-check-view-argument {
+    CREATE TABLE t1(a);
+    CREATE VIEW v1 AS SELECT a FROM t1;
+    PRAGMA integrity_check(v1);
+}
+expect {
+    ok
+}
+
+# Nor has a virtual table. SQLite calls the xIntegrity method of its module,
+# which generate_series's module lacks
+test integrity-check-virtual-table-argument {
+    PRAGMA integrity_check(generate_series);
+    PRAGMA quick_check(generate_series);
+}
+expect {
+    ok
+    ok
+}
+
+test integrity-check-without-rowid-table-argument {
+    CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+    INSERT INTO w VALUES ('a', 1), ('b', 2);
+    CREATE TABLE t2(x);
+    PRAGMA integrity_check(w);
+    PRAGMA quick_check(w);
+}
+expect {
+    ok
+    ok
+}
+
+# Without a schema, the table is looked up as a query looks it up, and the
+# check reads the database that has it
+test integrity-check-table-argument-in-attached-and-temp-databases {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t3(a UNIQUE);
+    INSERT INTO aux.t3 VALUES (1), (2);
+    CREATE TEMP TABLE t4(a UNIQUE);
+    INSERT INTO t4 VALUES (1);
+    PRAGMA integrity_check(t3);
+    PRAGMA aux.quick_check(t3);
+    PRAGMA integrity_check(t4);
+    PRAGMA integrity_check(sqlite_temp_master);
+}
+expect {
+    ok
+    ok
+    ok
+    ok
+}
+
+test integrity-check-unknown-table-argument {
+    PRAGMA integrity_check(nope);
+}
+expect error {
+    no such table: nope
+}
+
+# Only an unquoted number is an error limit
+test integrity-check-quoted-number-argument-is-a-table-name {
+    PRAGMA integrity_check('4');
+}
+expect error {
+    no such table: 4
+}
+
+# A number that SQLite's sqlite3GetInt32 does not read, because it is above
+# 2147483647 or does not start with a digit, names a table, with its sign
+test integrity-check-number-argument-above-int32-is-a-table-name {
+    PRAGMA integrity_check(2147483648);
+}
+expect error {
+    no such table: 2147483648
+}
+
+test integrity-check-hex-number-argument-above-int32-is-a-table-name {
+    PRAGMA integrity_check(0x80000000);
+}
+expect error {
+    no such table: 0x80000000
+}
+
+test integrity-check-negative-number-argument-is-a-table-name-with-its-sign {
+    PRAGMA quick_check(-2147483648);
+}
+expect error {
+    no such table: -2147483648
+}
+
+test integrity-check-number-argument-without-a-leading-digit-is-a-table-name {
+    PRAGMA integrity_check(.5);
+}
+expect error {
+    no such table: \.5
+}
+
+test integrity-check-table-argument-in-another-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t3(a);
+    PRAGMA main.quick_check(t3);
+}
+expect error {
+    no such table: main\.t3
+}
+
 # Test quick_check skips index validation (should still return ok)
 @cross-check-integrity
 test quick-check-skips-index {

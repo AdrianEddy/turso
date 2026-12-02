@@ -11,7 +11,7 @@ use turso_macros::{match_ignore_ascii_case, turso_debug_assert};
 
 use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
-    translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
+    translate_integrity_check, IntegrityCheckScope, MAX_INTEGRITY_CHECK_ERRORS,
 };
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
@@ -33,6 +33,7 @@ use crate::{
     bail_parse_error, CaptureDataChangesInfo, LimboError, Numeric, Result, Value,
     CDC_VERSION_CURRENT,
 };
+use std::borrow::Cow;
 use std::str::FromStr;
 use strum::IntoEnumIterator;
 
@@ -42,20 +43,6 @@ fn list_pragmas(program: &mut ProgramBuilder) {
         program.emit_result_row(register, 1);
     }
     program.add_pragma_result_column("pragma_list".into());
-}
-
-/// Parse max_errors from an optional value expression.
-/// Returns the parsed integer if value is a positive numeric literal, otherwise returns the
-/// default. SQLite uses the default for 0 too.
-fn parse_max_errors_from_value(value: &Option<Expr>) -> usize {
-    match value {
-        Some(Expr::Literal(Literal::Numeric(n))) => n
-            .parse::<usize>()
-            .ok()
-            .filter(|&max_errors| max_errors > 0)
-            .unwrap_or(MAX_INTEGRITY_CHECK_ERRORS),
-        _ => MAX_INTEGRITY_CHECK_ERRORS,
-    }
 }
 
 fn visible_database_ids_for_table_list(connection: &crate::Connection) -> crate::Result<BitSet> {
@@ -1641,24 +1628,44 @@ fn query_pragma(
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)
         }
-        PragmaName::IntegrityCheck => {
-            let max_errors = parse_max_errors_from_value(&value);
+        PragmaName::IntegrityCheck | PragmaName::QuickCheck => {
+            let (check_database_id, scope, max_errors) =
+                match parse_integrity_check_argument(value.as_ref()) {
+                    IntegrityCheckArgument::MaxErrors(max_errors) => {
+                        (database_id, IntegrityCheckScope::Database, max_errors)
+                    }
+                    IntegrityCheckArgument::Table(table_name) => {
+                        let (table_namespace, root_page) = resolve_integrity_check_table(
+                            resolver,
+                            namespace,
+                            schema_was_explicit,
+                            &table_name,
+                        )?;
+                        let scope = IntegrityCheckScope::Table {
+                            namespace: table_namespace.id,
+                            root_page,
+                        };
+                        (
+                            table_namespace.database_id,
+                            scope,
+                            MAX_INTEGRITY_CHECK_ERRORS,
+                        )
+                    }
+                };
+            // The table can be in another database than the one the pragma names, and the
+            // statement reads that database.
+            if check_database_id != database_id {
+                let schema_cookie =
+                    resolver.with_schema(check_database_id, |schema| schema.schema_version);
+                program.begin_read_on_database(check_database_id, schema_cookie)?;
+            }
             translate_integrity_check(
                 program,
                 resolver,
-                database_id,
+                check_database_id,
+                &scope,
                 max_errors,
-                connection.as_ref(),
-            )?;
-            Ok(TransactionMode::Read)
-        }
-        PragmaName::QuickCheck => {
-            let max_errors = parse_max_errors_from_value(&value);
-            translate_quick_check(
-                program,
-                resolver,
-                database_id,
-                max_errors,
+                pragma == PragmaName::QuickCheck,
                 connection.as_ref(),
             )?;
             Ok(TransactionMode::Read)
@@ -1958,6 +1965,123 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
     }
+}
+
+/// The argument of PRAGMA integrity_check and PRAGMA quick_check.
+#[derive(Debug)]
+enum IntegrityCheckArgument<'a> {
+    /// The most errors to report.
+    MaxErrors(usize),
+    /// The name of the one table to check.
+    Table(Cow<'a, str>),
+}
+
+/// Reads the argument of PRAGMA integrity_check and PRAGMA quick_check as SQLite's
+/// sqlite3Pragma does. A number that sqlite3GetInt32 reads is the most errors to report, with
+/// the default for 0. Any other value names the one table to check: a name, a string (a
+/// quoted number too), a keyword, or a number that sqlite3GetInt32 rejects, such as
+/// 2147483648 or `.5`.
+fn parse_integrity_check_argument(value: Option<&Expr>) -> IntegrityCheckArgument<'_> {
+    let (negative, number) = match value {
+        Some(Expr::Name(name)) => {
+            return IntegrityCheckArgument::Table(Cow::Borrowed(name.as_str()))
+        }
+        Some(Expr::Literal(Literal::Keyword(keyword))) => {
+            return IntegrityCheckArgument::Table(Cow::Borrowed(keyword))
+        }
+        Some(Expr::Literal(Literal::Numeric(number))) => (false, number),
+        Some(Expr::Unary(operator, operand)) => match operand.as_ref() {
+            Expr::Literal(Literal::Numeric(number)) => {
+                (*operator == ast::UnaryOperator::Negative, number)
+            }
+            _ => return IntegrityCheckArgument::MaxErrors(MAX_INTEGRITY_CHECK_ERRORS),
+        },
+        _ => return IntegrityCheckArgument::MaxErrors(MAX_INTEGRITY_CHECK_ERRORS),
+    };
+    // SQLite's parser drops the sign of `+N` and `-N`, and sqlite3GetInt32 reads the number's
+    // own token, so `-2` is 2. A `_` between two digits only separates them, as in Turso's
+    // other numbers (SQLite refuses one in a pragma).
+    let digits = if number.contains('_') {
+        Cow::Owned(number.replace('_', ""))
+    } else {
+        Cow::Borrowed(number.as_str())
+    };
+    match parse_leading_int32(&digits) {
+        Some(max_errors) => IntegrityCheckArgument::MaxErrors(
+            usize::try_from(max_errors)
+                .ok()
+                .filter(|&max_errors| max_errors > 0)
+                .unwrap_or(MAX_INTEGRITY_CHECK_ERRORS),
+        ),
+        // The table name keeps the sign, as SQLite's does.
+        None if negative => IntegrityCheckArgument::Table(Cow::Owned(format!("-{number}"))),
+        None => IntegrityCheckArgument::Table(Cow::Borrowed(number)),
+    }
+}
+
+/// SQLite's sqlite3GetInt32 on the text of an unsigned number: the decimal or `0x` hexadecimal
+/// integer that the text starts with, read up to its first character that is not a digit, so
+/// `2.5` is 2 and `1e3` is 1. None when the text does not start with a digit or the integer is
+/// above 2147483647.
+fn parse_leading_int32(number: &str) -> Option<i32> {
+    let (digits, radix) = match number
+        .strip_prefix("0x")
+        .or_else(|| number.strip_prefix("0X"))
+    {
+        Some(hex) if hex.starts_with(|c: char| c.is_ascii_hexdigit()) => (hex, 16),
+        _ if number.starts_with(|c: char| c.is_ascii_digit()) => (number, 10),
+        _ => return None,
+    };
+    let len = digits
+        .bytes()
+        .take_while(|&byte| char::from(byte).is_digit(radix))
+        .count();
+    i32::from_str_radix(&digits[..len], radix).ok()
+}
+
+/// The namespace of the table that `PRAGMA integrity_check(<table>)` names and the root page
+/// of its B-tree, found as `PRAGMA table_info` finds its table. A view or a virtual table is
+/// found too, and has no B-tree to check (`None`). SQLite checks nothing for a view either, and
+/// for a virtual table it calls the module's xIntegrity method, which none of Turso's modules
+/// has.
+fn resolve_integrity_check_table(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    schema_was_explicit: bool,
+    table_name: &str,
+) -> Result<(NamespaceRef, Option<i64>)> {
+    let table_namespace =
+        resolve_table_pragma_namespace(resolver, namespace, schema_was_explicit, table_name)?;
+    let lookup_name = normalize_table_pragma_lookup_name(table_namespace.database_id, table_name);
+    // As in SQLite's sqlite3FindTable, sqlite_temp_schema and sqlite_temp_master name the
+    // schema table of temp only, though Schema::get_table finds sqlite_schema for them in any
+    // database.
+    let names_temp_schema_table_elsewhere = table_namespace.database_id != crate::TEMP_DB_ID
+        && (lookup_name.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME)
+            || lookup_name.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME_ALT));
+    let root_page = resolver.with_schema(table_namespace.database_id, |schema| {
+        if names_temp_schema_table_elsewhere {
+            return None;
+        }
+        match schema.get_table(table_namespace.id, &lookup_name) {
+            Some(table) => Some(table.btree().map(|table| table.root_page)),
+            None => (schema.get_view(table_namespace.id, &lookup_name).is_some()
+                || schema
+                    .get_materialized_view(table_namespace.id, &lookup_name)
+                    .is_some())
+            .then_some(None),
+        }
+    });
+    let Some(root_page) = root_page else {
+        if schema_was_explicit {
+            let schema_name = resolver
+                .name_of_namespace(table_namespace)
+                .expect("the namespace that the pragma names exists");
+            bail_parse_error!("no such table: {schema_name}.{table_name}");
+        }
+        bail_parse_error!("no such table: {table_name}");
+    };
+    Ok((table_namespace, root_page))
 }
 
 fn find_index_or_without_rowid_primary_key(

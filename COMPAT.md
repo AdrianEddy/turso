@@ -250,7 +250,7 @@ avoid this window.
 | PRAGMA index_info                | ✅ Yes        |                                              |
 | PRAGMA index_list                | ✅ Yes        |                                              |
 | PRAGMA index_xinfo               | ✅ Yes        |                                              |
-| PRAGMA integrity_check           | ✅ Yes        |                                              |
+| PRAGMA integrity_check           | 🚧 Partial    | Checks only the main database when no schema or table is named |
 | PRAGMA journal_mode              | ✅ Yes        |                                              |
 | PRAGMA journal_size_limit        | ❌ No         |                                              |
 | PRAGMA legacy_alter_table        | ❌ No         |                                              |
@@ -265,7 +265,7 @@ avoid this window.
 | PRAGMA parser_trace              | ❌ No         |                                              |
 | PRAGMA pragma_list               | ✅ Yes        |                                              |
 | PRAGMA query_only                | ✅ Yes        |                                              |
-| PRAGMA quick_check               | ✅ Yes        |                                              |
+| PRAGMA quick_check               | 🚧 Partial    | Checks only the main database when no schema or table is named |
 | PRAGMA read_uncommitted          | ❌ No         |                                              |
 | PRAGMA recursive_triggers        | ❌ No         |                                              |
 | PRAGMA reverse_unordered_selects | ❌ No         |                                              |

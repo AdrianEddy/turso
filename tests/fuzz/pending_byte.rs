@@ -69,3 +69,47 @@ pub fn fuzz_pending_byte_database(db: TempDatabase) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// A partial integrity check does not report the pages that its table does
+/// not use, but it reports the pending byte page when its table uses it, as
+/// SQLite does.
+#[turso_macros::test]
+#[cfg(feature = "test_helper")]
+#[serial_test::file_serial]
+pub fn test_partial_integrity_check_reports_the_pending_byte_page(db: TempDatabase) {
+    // t has root page 2 only. u has root page 3, and its rows split it, so
+    // its leaves are pages 4 and up.
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("CREATE TABLE u(x)").unwrap();
+    conn.execute("INSERT INTO u SELECT zeroblob(1000) FROM generate_series(1, 20)")
+        .unwrap();
+
+    // Move the pending byte onto page 4, which u uses.
+    TempDatabase::set_pending_byte(3 * 4096);
+    let check = |pragma: &str| -> Vec<String> {
+        conn.pragma_query(pragma)
+            .unwrap()
+            .into_iter()
+            .map(|row| match row.as_slice() {
+                [turso_core::Value::Text(text)] => text.as_str().to_string(),
+                other => panic!("PRAGMA {pragma} returned {other:?}"),
+            })
+            .collect()
+    };
+    let (database, u, t) = (
+        check("integrity_check"),
+        check("integrity_check(u)"),
+        check("integrity_check(t)"),
+    );
+    TempDatabase::reset_pending_byte();
+
+    let used = "Pending byte page 4 is being used";
+    assert!(
+        database.iter().any(|row| row.contains(used)),
+        "{database:?}"
+    );
+    assert!(u.iter().any(|row| row.contains(used)), "{u:?}");
+    assert_eq!(t, ["ok"]);
+}

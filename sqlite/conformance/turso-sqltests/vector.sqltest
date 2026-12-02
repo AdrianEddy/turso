@@ -11,8 +11,12 @@ test vector-index-integrity-check {
         (3, vector32_sparse('[0,0,0]'));
     PRAGMA integrity_check;
     PRAGMA quick_check;
+    PRAGMA integrity_check(v);
+    PRAGMA quick_check(v);
 }
 expect {
+    ok
+    ok
     ok
     ok
 }

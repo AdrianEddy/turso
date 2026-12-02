@@ -1,6 +1,6 @@
 use crate::alloc::Arc;
 use crate::ast::{self, TableInternalId};
-use crate::namespace::NamespaceRef;
+use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Column;
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{emit_stored_column, emit_table_column};
@@ -17,7 +17,7 @@ use crate::{
     },
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
-        insn::{CmpInsFlags, Insn, IntegrityCkData},
+        insn::{CmpInsFlags, Insn, IntegrityCkCoverage, IntegrityCkData},
         BranchOffset, CursorID,
     },
     HashSet,
@@ -27,6 +27,26 @@ use crate::{types::StrictType, Result};
 /// Maximum number of errors to report with integrity check. If we exceed this number we will
 /// short circuit the procedure and return early to not waste time. SQLite uses 100 as default.
 pub const MAX_INTEGRITY_CHECK_ERRORS: usize = 100;
+
+/// What an integrity check reads.
+#[derive(Debug)]
+pub enum IntegrityCheckScope {
+    /// Every table and index of the database, its freelist, and whether each page of the file
+    /// is used exactly once.
+    Database,
+    /// One table and its indexes: SQLite's partial integrity check,
+    /// `PRAGMA integrity_check(<table>)`. The pages of the other tables are not read, so the
+    /// check cannot report pages that no table uses or that two tables share, and it reads the
+    /// freelist only when the table is `sqlite_schema`.
+    Table {
+        namespace: NamespaceId,
+        /// The root page of the table's B-tree as the connection's schema has it, or `None` for
+        /// a view or a virtual table, which has no B-tree. The check finds the table by this
+        /// root, not by its name: under MVCC the B-tree pass reads the file's schema, which
+        /// still has the committed name of a table that the transaction renamed.
+        root_page: Option<i64>,
+    },
+}
 
 enum BoundIndexColumn {
     Column(usize),
@@ -42,39 +62,12 @@ struct BoundIntegrityIndex {
     unique_nullable: Vec<bool>,
 }
 
-/// Translate PRAGMA integrity_check.
+/// Translate PRAGMA integrity_check, or PRAGMA quick_check when `quick` is set.
 pub fn translate_integrity_check(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
-    max_errors: usize,
-    connection: &crate::Connection,
-) -> crate::Result<()> {
-    translate_integrity_check_impl(
-        program,
-        resolver,
-        database_id,
-        max_errors,
-        false,
-        connection,
-    )
-}
-
-/// Translate PRAGMA quick_check.
-pub fn translate_quick_check(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
-    max_errors: usize,
-    connection: &crate::Connection,
-) -> crate::Result<()> {
-    translate_integrity_check_impl(program, resolver, database_id, max_errors, true, connection)
-}
-
-fn translate_integrity_check_impl(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    database_id: usize,
+    scope: &IntegrityCheckScope,
     max_errors: usize,
     quick: bool,
     connection: &crate::Connection,
@@ -93,6 +86,7 @@ fn translate_integrity_check_impl(
                     program,
                     resolver,
                     database_id,
+                    scope,
                     max_errors,
                     quick,
                     Some(mv_store.as_ref()),
@@ -106,6 +100,7 @@ fn translate_integrity_check_impl(
                 program,
                 resolver,
                 database_id,
+                scope,
                 max_errors,
                 quick,
                 None,
@@ -168,6 +163,7 @@ fn translate_integrity_check_for_schema(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
+    scope: &IntegrityCheckScope,
     max_errors: usize,
     quick: bool,
     mv_store: Option<&crate::MvStore>,
@@ -175,33 +171,53 @@ fn translate_integrity_check_for_schema(
     // 1) Run low-level btree/freelist/overflow verification first. This mirrors
     // SQLite's OP_IntegrityCk front-pass and can already emit corruption errors
     // before any row-by-row semantic checks run.
-    let mut root_pages = resolved_root_pages(schema, mv_store);
-    let live_root_pages: HashSet<i64> = root_pages.iter().copied().collect();
-    let connection_root_pages: HashSet<i64> = resolved_root_pages(connection_schema, mv_store)
-        .into_iter()
-        .collect();
+    let tables = checked_tables(schema, scope, mv_store);
+    let mut root_pages = resolved_root_pages(schema, &tables, mv_store, scope);
+    let connection_root_pages: HashSet<i64> = resolved_root_pages(
+        connection_schema,
+        &checked_tables(connection_schema, scope, mv_store),
+        mv_store,
+        scope,
+    )
+    .into_iter()
+    .collect();
 
     let passive = mv_store.is_some_and(|mv_store| mv_store.uses_passive_checkpoint());
     let mut dropped_roots = Vec::new();
-    for &dropped_root in &schema.dropped_root_pages {
-        if live_root_pages.contains(&dropped_root) {
-            continue;
-        }
-        if passive {
-            dropped_roots.push(dropped_root);
-        } else {
-            root_pages.push(dropped_root);
+    // The B-trees of dropped objects belong to no table, so a check of one table
+    // does not walk them.
+    if let IntegrityCheckScope::Database = scope {
+        let live_root_pages: HashSet<i64> = root_pages.iter().copied().collect();
+        for &dropped_root in &schema.dropped_root_pages {
+            if live_root_pages.contains(&dropped_root) {
+                continue;
+            }
+            if passive {
+                dropped_roots.push(dropped_root);
+            } else {
+                root_pages.push(dropped_root);
+            }
         }
     }
 
     let registers = Registers::init(program, max_errors);
 
+    // As SQLite's sqlite3BtreeIntegrityCheck, a check of one table walks the freelist only
+    // when the table's root is page 1, as sqlite_schema's is; the table's root comes first.
+    let coverage = match scope {
+        IntegrityCheckScope::Database => IntegrityCkCoverage::Full,
+        IntegrityCheckScope::Table { .. } if root_pages.first() == Some(&1) => {
+            IntegrityCkCoverage::PartialWithFreelist
+        }
+        IntegrityCheckScope::Table { .. } => IntegrityCkCoverage::Partial,
+    };
     program.emit_insn(Insn::IntegrityCk {
         data: Box::new(IntegrityCkData {
             db: database_id,
             max_errors,
             roots: root_pages,
             dropped_roots,
+            coverage,
             message_register: registers.message,
         }),
     });
@@ -232,11 +248,7 @@ fn translate_integrity_check_for_schema(
     //    - CHECK constraints
     //    - index membership/uniqueness (integrity_check only)
     //    - index cardinality cross-checks
-    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
-        schema
-            .tables(namespace)
-            .map(move |table| (namespace, table))
-    }) {
+    for (namespace, table) in tables {
         let Table::BTree(btree_table) = table.as_ref() else {
             continue;
         };
@@ -642,23 +654,21 @@ fn translate_integrity_check_for_schema(
     Ok(())
 }
 
-fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Vec<i64> {
+/// The root pages of the B-trees of `tables` and their indexes, and for the whole database
+/// those of the materialized views that an incompatible storage version wrote.
+fn resolved_root_pages(
+    schema: &Schema,
+    tables: &[(NamespaceId, Arc<Table>)],
+    mv_store: Option<&crate::MvStore>,
+    scope: &IntegrityCheckScope,
+) -> Vec<i64> {
     let mut root_pages = Vec::new();
 
     // integrity_check verifies the physical file, so a placeholder (negative) root for an
     // object a passive checkpoint has since materialized must be resolved to its real page.
-    let resolve_root = |root_page: i64| -> i64 {
-        match mv_store {
-            Some(mv) => mv.resolve_root_page(root_page),
-            None => root_page,
-        }
-    };
+    let resolve_root = |root_page: i64| resolve_root_page(mv_store, root_page);
 
-    for (namespace, table) in schema.namespace_ids().flat_map(|namespace| {
-        schema
-            .tables(namespace)
-            .map(move |table| (namespace, table))
-    }) {
+    for &(namespace, ref table) in tables {
         if let Table::BTree(btree_table) = table.as_ref() {
             let table_root = resolve_root(btree_table.root_page);
             if table_root < 0 {
@@ -682,17 +692,94 @@ fn resolved_root_pages(schema: &Schema, mv_store: Option<&crate::MvStore>) -> Ve
     // recreate" error instead of touching storage this build cannot
     // interpret. Its btree still owns a real page, though, so it must be
     // counted here or the structural pass below reports it as orphaned.
-    for root_page in schema
-        .namespace_ids()
-        .flat_map(|namespace| schema.incompatible_materialized_view_roots(namespace))
-    {
-        let view_root = resolve_root(root_page);
-        if view_root > 0 {
-            root_pages.push(view_root);
+    // A check of one table does not report orphaned pages, so it leaves
+    // such views out.
+    if let IntegrityCheckScope::Database = scope {
+        for root_page in schema
+            .namespace_ids()
+            .flat_map(|namespace| schema.incompatible_materialized_view_roots(namespace))
+        {
+            let view_root = resolve_root(root_page);
+            if view_root > 0 {
+                root_pages.push(view_root);
+            }
         }
     }
 
     root_pages
+}
+
+/// The tables of `schema` that `scope` covers, with their namespaces: every table of the
+/// database, or the table whose B-tree has the scope's root page together with the tables
+/// that its index methods keep their data in.
+fn checked_tables(
+    schema: &Schema,
+    scope: &IntegrityCheckScope,
+    mv_store: Option<&crate::MvStore>,
+) -> Vec<(NamespaceId, Arc<Table>)> {
+    let (namespace, root_page) = match *scope {
+        IntegrityCheckScope::Database => {
+            return schema
+                .namespace_ids()
+                .flat_map(|namespace| {
+                    schema
+                        .tables(namespace)
+                        .map(move |table| (namespace, Arc::clone(table)))
+                })
+                .collect();
+        }
+        IntegrityCheckScope::Table {
+            namespace,
+            root_page: Some(root_page),
+        } => (namespace, resolve_root_page(mv_store, root_page)),
+        IntegrityCheckScope::Table {
+            root_page: None, ..
+        } => return Vec::new(),
+    };
+    // The schema has no index by root page, so the table is looked for among the tables of
+    // its namespace. Under MVCC the file's schema and the transaction's can differ in their
+    // namespaces, and `Schema::tables` expects the namespace to exist. Both roots are
+    // resolved: the transaction's schema can still have the placeholder root of a table that
+    // a checkpoint has since written to the file.
+    if !schema.has_namespace(namespace) {
+        return Vec::new();
+    }
+    let found = schema
+        .tables(namespace)
+        .find_map(|table| match table.as_ref() {
+            Table::BTree(btree_table)
+                if resolve_root_page(mv_store, btree_table.root_page) == root_page =>
+            {
+                Some((table, btree_table))
+            }
+            _ => None,
+        });
+    let Some((table, btree_table)) = found else {
+        return Vec::new();
+    };
+    let mut tables = vec![(namespace, Arc::clone(table))];
+    // An index method such as `fts` keeps its data in tables of its own, which core creates
+    // in the root namespace. They hold the B-trees of the table's index, so they are checked
+    // with the table, as the B-trees of its other indexes are.
+    for method in schema
+        .get_indices(namespace, btree_table.name.as_str())
+        .filter_map(|index| index.index_method.as_ref())
+    {
+        for backing_table in method.backing_schema().tables {
+            if let Some(backing_table) =
+                schema.get_table(NamespaceId::ROOT, &backing_table.table_name())
+            {
+                tables.push((NamespaceId::ROOT, backing_table));
+            }
+        }
+    }
+    tables
+}
+
+/// The page of the file that `root_page` names. Under MVCC a negative root is the placeholder
+/// of an object that a checkpoint may since have written to the file.
+fn resolve_root_page(mv_store: Option<&crate::MvStore>, root_page: i64) -> i64 {
+    mv_store.map_or(root_page, |mv_store| mv_store.resolve_root_page(root_page))
 }
 
 struct Registers {

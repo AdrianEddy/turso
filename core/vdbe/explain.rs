@@ -2555,13 +2555,14 @@ pub fn insn_to_row(
                     max_errors,
                     roots,
                     dropped_roots,
+                    coverage,
                     message_register,
                 } = data.as_ref();
                 (
                     "IntegrityCk",
                     *max_errors as i64,
                     0,
-                    0,
+                    *coverage as i64,
                     Value::build_text(""),
                     0,
                     format!("db={db} roots={roots:?} dropped_roots={dropped_roots:?} message_register={message_register}"),
