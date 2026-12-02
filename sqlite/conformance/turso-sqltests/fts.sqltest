@@ -1223,3 +1223,120 @@ test fts-distinct-on-score-keeps-one-row-per-score {
 expect {
     1
 }
+
+@backend cli
+test fts-term-range-matches-a-prefix {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+    CREATE INDEX fx ON d USING fts(title, body);
+    INSERT INTO d VALUES (1, 'data', 'x'), (2, 'Database design', 'x'), (3, 'dat', 'x'), (4, 'datb', 'x');
+    INSERT INTO d VALUES (5, 'x', 'datasets'), (6, 'jazz', 'x'), (7, 'jaß', 'x'), (8, 'jay', 'x');
+    INSERT INTO d VALUES (9, 'aƀ', 'x'), (10, 'aƀc', 'x'), (11, 'aƃ', 'x');
+    SELECT id FROM d WHERE fts_match(title, body, 'title:[data TO datb\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(title, body, 'title:[DATA TO DATB\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(title, body, 'body:[data TO datb\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(title, body, 'title:[jaz TO jaª\}') ORDER BY id;
+    -- The tokenizer lowercases the upper bound too: Ɓ becomes ɓ, which sorts after ƃ.
+    SELECT id FROM d WHERE fts_match(title, body, 'title:[aƀ TO aƃ\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(title, body, 'title:[aƀ TO aƁ\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(title, body, 'title:data^2 title:[data TO datb\}')
+    ORDER BY fts_score(title, body, 'title:data^2 title:[data TO datb\}') DESC LIMIT 1;
+}
+expect {
+    1
+    2
+    1
+    2
+    5
+    6
+    9
+    10
+    9
+    10
+    11
+    1
+}
+
+@backend cli
+test fts-term-range-with-the-whitespace-tokenizer {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body) WITH (tokenizer = 'whitespace');
+    INSERT INTO d VALUES (1, 'pocią'), (2, 'pociąg'), (3, 'pociąć'), (4, 'pocia');
+    INSERT INTO d VALUES (5, 'Pociąg'), (6, 'pociąg,'), (7, 'pocićz');
+    SELECT id FROM d WHERE fts_match(body, 'body:[pocią TO pociĆ\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(body, 'body:[Pocią TO PociĆ\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(body, 'body:[pociąg, TO pociąg-\}') ORDER BY id;
+    -- A bound keeps its quotes, and so does the term the tokenizer makes of it.
+    SELECT count(*) FROM d WHERE fts_match(body, 'body:["pocią" TO "pociĆ"\}');
+}
+expect {
+    1
+    2
+    3
+    6
+    5
+    6
+    0
+}
+
+@backend cli
+test fts-phrase-prefix {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES (1, 'full text search'), (2, 'full text seams'), (3, 'full text');
+    INSERT INTO d VALUES (4, 'text search full'), (5, 'full text sea');
+    SELECT id FROM d WHERE fts_match(body, '"full text sea"*') ORDER BY id;
+}
+expect {
+    1
+    2
+    5
+}
+
+@backend cli
+test fts-star-after-one-word-is-not-a-prefix {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES (1, 'data'), (2, 'database'), (3, 'dat');
+    -- The parser reads data* as one word, and the default tokenizer drops the *.
+    SELECT id FROM d WHERE fts_match(body, 'data*') ORDER BY id;
+}
+expect {
+    1
+}
+
+@backend cli
+test fts-phrase-prefix-of-one-word-error {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES (1, 'data');
+    SELECT id FROM d WHERE fts_match(body, '"data"*');
+}
+expect error {
+    PhrasePrefixRequiresAtLeastTwoTerms
+}
+
+@backend cli
+test fts-rowid-range-in-the-query {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES (-5, 'x'), (1, 'x'), (3, 'x y'), (4, 'y');
+    INSERT INTO d VALUES (7, 'x'), (10, 'x');
+    DELETE FROM d WHERE id = 10;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:[1 TO 7\}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:{* TO 7}') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:[-5 TO 1]') ORDER BY id;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:>=7') ORDER BY id;
+    SELECT id FROM d WHERE body MATCH 'rowid:[3 TO 4]' ORDER BY id;
+}
+expect {
+    1
+    3
+    -5
+    1
+    3
+    -5
+    1
+    7
+    3
+    4
+}

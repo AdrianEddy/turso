@@ -988,6 +988,148 @@ fn query_hits(cursor: &mut FtsCursor, pattern: i64, query: &str, limit: i64) -> 
 }
 
 #[test]
+fn text_term_range_is_prefix() {
+    // A term range is how a query matches the words that start with a
+    // prefix: the term dictionary is sorted, so `[pre TO prf}` holds exactly
+    // the terms that start with `pre`.
+    let attachment = test_attachment();
+    let (first, _) = build_and_load_segment(
+        &attachment,
+        &[
+            (1, "pre"),
+            (2, "prefix"),
+            (3, "pr"),
+            (4, "prf"),
+            (5, "apre"),
+        ],
+    );
+    let (second, _) = build_and_load_segment(
+        &attachment,
+        &[(6, "Prelude pressure"), (7, "pressure"), (8, "pra prz")],
+    );
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.segments = vec![first, second];
+    for (query, expected) in [
+        ("title:[pre TO prf}", &[1, 2, 6, 7][..]),
+        // The column's tokenizer analyzes the bounds as it does the text.
+        ("title:[PRE TO PRF}", &[1, 2, 6, 7]),
+        ("title:[pre TO prf]", &[1, 2, 4, 6, 7]),
+        ("title:{pre TO prf}", &[2, 6, 7]),
+    ] {
+        assert_eq!(matching_rowids(&mut cursor, query), expected, "{query}");
+    }
+
+    // Every match of a range has the same score, so a query ranks the exact
+    // word first by adding it with a boost, and keeps the other matches.
+    let hits = query_hits(&mut cursor, FTS_PATTERN_COMBINED, "title:[pre TO prf}", -1);
+    assert_eq!(hits.len(), 4);
+    assert!(
+        hits.iter()
+            .all(|hit| hit.1 == hits[0].1 && hit.1 != Value::from_f64(0.0)),
+        "{hits:?}"
+    );
+    let ranked = query_hits(
+        &mut cursor,
+        FTS_PATTERN_COMBINED_ORDERED,
+        "title:pre^2 title:[pre TO prf}",
+        -1,
+    );
+    let mut rowids: Vec<i64> = ranked.iter().map(|hit| hit.0).collect();
+    rowids.sort_unstable();
+    assert_eq!(rowids, [1, 2, 6, 7], "{ranked:?}");
+    assert_eq!(ranked[0].0, 1, "{ranked:?}");
+    assert!(
+        ranked[1..]
+            .iter()
+            .all(|hit| hit.1 == ranked[1].1 && hit.1.as_float() < ranked[0].1.as_float()),
+        "{ranked:?}"
+    );
+
+    let values = [
+        Register::Value(Value::from_i64(FTS_PATTERN_MATCH)),
+        Register::Value(Value::from_text("title:[pre-fix TO prf}".to_owned())),
+        Register::Value(Value::from_i64(-1)),
+        Register::Value(Value::from_text("0,1".to_owned())),
+    ];
+    let Err(error) = cursor.query_start(&values) else {
+        panic!("a bound that the tokenizer splits into two words must be an error");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Range query boundary cannot have multiple tokens"),
+        "{error}"
+    );
+
+    cursor.segments[1].deleted.insert(1);
+    cursor.invalidate_snapshot_view();
+    assert_eq!(
+        matching_rowids(&mut cursor, "title:[pre TO prf}"),
+        [1, 2, 6]
+    );
+}
+
+#[test]
+fn rowid_range_in_query_string() {
+    let attachment = test_attachment();
+    let (first, _) = build_and_load_segment(&attachment, &[(-5, "x y z"), (1, "x"), (3, "x y")]);
+    let (second, _) = build_and_load_segment(&attachment, &[(4, "y"), (7, "x x"), (10, "x")]);
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.segments = vec![first, second];
+    for (query, expected) in [
+        ("x AND rowid:[1 TO 7}", &[1, 3][..]),
+        ("x AND rowid:{1 TO 7]", &[3, 7]),
+        ("+x +rowid:{* TO 7}", &[-5, 1, 3]),
+        ("x AND rowid:[-5 TO 1]", &[-5, 1]),
+        ("x AND rowid:>=7", &[7, 10]),
+        ("x AND rowid:<1", &[-5]),
+        ("x AND rowid:[11 TO *]", &[]),
+        // A range alone matches every row in it, whatever its text.
+        ("rowid:[3 TO 4]", &[3, 4]),
+    ] {
+        assert_eq!(matching_rowids(&mut cursor, query), expected, "{query}");
+    }
+
+    // A rowid range adds the same score to every match, so the matches in
+    // the range keep their order by relevance.
+    let by_relevance = |scored_hits: Vec<(i64, Value)>| -> Vec<i64> {
+        let mut ranked: Vec<(f64, i64)> = scored_hits
+            .into_iter()
+            .map(|(rowid, score)| (score.as_float(), rowid))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        ranked.into_iter().map(|(_, rowid)| rowid).collect()
+    };
+    let all = by_relevance(query_hits(&mut cursor, FTS_PATTERN_COMBINED, "x", -1));
+    let in_range = by_relevance(query_hits(
+        &mut cursor,
+        FTS_PATTERN_COMBINED,
+        "+x +rowid:[1 TO 10}",
+        -1,
+    ));
+    assert_eq!(
+        in_range,
+        all.into_iter()
+            .filter(|rowid| (1..10).contains(rowid))
+            .collect::<Vec<_>>()
+    );
+
+    cursor.segments[1].deleted.insert(2);
+    cursor.invalidate_snapshot_view();
+    assert_eq!(matching_rowids(&mut cursor, "x AND rowid:>=7"), [7]);
+}
+
+/// The rowids of the live documents that match `query`, in ascending order.
+fn matching_rowids(cursor: &mut FtsCursor, query: &str) -> Vec<i64> {
+    let mut rowids: Vec<i64> = query_hits(cursor, FTS_PATTERN_MATCH, query, -1)
+        .into_iter()
+        .map(|(rowid, _)| rowid)
+        .collect();
+    rowids.sort_unstable();
+    rowids
+}
+
+#[test]
 fn fts_write_errors_do_not_infer_out_of_memory_from_the_message() {
     let directory = BuildDirectory::default();
     let other = std::io::Error::other("memory allocation failed");
