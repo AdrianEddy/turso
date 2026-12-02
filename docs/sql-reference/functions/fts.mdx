@@ -187,6 +187,30 @@ SELECT fts_highlight('The quick brown fox', '<em>', '</em>', 'quick fox');
 
 ---
 
+## Newest Matches First
+
+`ORDER BY rowid DESC LIMIT n` (or `ORDER BY` the table's `INTEGER PRIMARY KEY`) after `fts_match` returns the `n` matching rows with the largest rowids, and `ASC` the `n` with the smallest. The FTS index returns these rows in order, so the query does not sort its matches, and `fts_score` can still be selected.
+
+To read the next page, put the last rowid of the previous page into the query string as a [rowid range](#query-syntax):
+
+```sql
+-- The 20 newest articles about databases
+SELECT id, title FROM articles
+WHERE fts_match(title, body, 'database')
+ORDER BY id DESC
+LIMIT 20;
+
+-- The next 20, if the last row above had id 1234
+SELECT id, title FROM articles
+WHERE fts_match(title, body, 'database AND rowid:<1234')
+ORDER BY id DESC
+LIMIT 20;
+```
+
+A query that adds a condition outside `fts_match` (such as `AND id < 1234`), an `OFFSET`, `NULLS FIRST`/`NULLS LAST`, or `DISTINCT` returns the same rows, but sorts all matches to find them.
+
+---
+
 ## Query Syntax {#query-syntax}
 
 The query string passed to `fts_match` and `fts_score` supports Tantivy's query parser syntax.
@@ -208,6 +232,7 @@ The query string passed to `fts_match` and `fts_score` supports Tantivy's query 
 | Prefix search | `'data*'` | Match terms starting with "data" |
 | Column-specific | `'title:database'` | Match "database" only in the `title` field |
 | Boosting | `'title:database^2'` | Boost matches in `title` by a factor of 2 |
+| Rowid range | `'rowid:[100 TO 200}'` | Match rows whose rowid is from 100 up to, but not including, 200. `[` and `]` include a bound, `{` and `}` exclude it, and `*` leaves it open. `'rowid:<200'`, `'rowid:>=100'` and the like work too |
 
 ### Examples
 
@@ -234,6 +259,9 @@ ORDER BY score DESC;
 
 -- Exclusion: match "database" but not "nosql"
 SELECT * FROM articles WHERE fts_match(title, body, 'database NOT nosql');
+
+-- Rowid range: match "database" in rows 100 to 199
+SELECT * FROM articles WHERE fts_match(title, body, 'database AND rowid:[100 TO 200}');
 ```
 
 ---

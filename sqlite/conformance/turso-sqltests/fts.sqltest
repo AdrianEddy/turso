@@ -26,6 +26,95 @@ expect {
 }
 
 @backend cli
+test fts-order-by-rowid-limit {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES (10, 'x'), (40, 'x y'), (20, 'y');
+    INSERT INTO d VALUES (30, 'x'), (5, 'x');
+    INSERT INTO d VALUES (50, 'x');
+    DELETE FROM d WHERE id = 50;
+    UPDATE d SET body = 'x' WHERE id = 20;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 3;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY rowid DESC LIMIT 2;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id LIMIT 2;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id ASC LIMIT 10;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 0;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT -1;
+    SELECT id FROM d WHERE body MATCH 'y' ORDER BY id DESC LIMIT 5;
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 2 OFFSET 1;
+    SELECT id FROM d WHERE fts_match(body, 'x') AND id < 30 ORDER BY id DESC LIMIT 2;
+}
+expect {
+    40
+    30
+    20
+    40
+    30
+    5
+    10
+    5
+    10
+    20
+    30
+    40
+    40
+    30
+    20
+    10
+    5
+    40
+    30
+    20
+    20
+    10
+}
+
+@backend cli
+test fts-order-by-rowid-with-a-rowid-range-in-the-query {
+    CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES (1, 'x'), (2, 'x'), (3, 'y'), (4, 'x');
+    INSERT INTO d VALUES (5, 'x'), (6, 'x'), (7, 'x');
+    SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 2;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:<6') ORDER BY id DESC LIMIT 2;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:<4') ORDER BY id DESC LIMIT 2;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:<1') ORDER BY id DESC LIMIT 2;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:[2 TO 5]') ORDER BY id LIMIT 10;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:{2 TO 6}') ORDER BY id DESC LIMIT 10;
+    SELECT id FROM d WHERE fts_match(body, 'x AND rowid:>2') ORDER BY id LIMIT 2;
+}
+expect {
+    7
+    6
+    5
+    4
+    2
+    1
+    2
+    4
+    5
+    5
+    4
+    4
+    5
+}
+
+@backend cli
+test fts-order-by-a-column-named-rowid {
+    CREATE TABLE d(rowid TEXT, body TEXT);
+    CREATE INDEX fx ON d USING fts(body);
+    INSERT INTO d VALUES ('a', 'x'), ('c', 'x'), ('b', 'x');
+    SELECT rowid FROM d WHERE fts_match(body, 'x') ORDER BY rowid DESC LIMIT 2;
+    SELECT _rowid_, rowid FROM d WHERE fts_match(body, 'x') ORDER BY _rowid_ DESC LIMIT 2;
+}
+expect {
+    c
+    b
+    3|b
+    2|c
+}
+
+@backend cli
 test fts-delete-where-match {
     CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT);
     CREATE INDEX t_idx ON t USING fts (x);

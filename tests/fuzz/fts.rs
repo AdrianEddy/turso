@@ -52,10 +52,10 @@ mod tests {
             .collect()
     }
 
-    fn actual_ids(conn: &Arc<Connection>, token: &str) -> Vec<i64> {
+    fn actual_ids(conn: &Arc<Connection>, token: &str, order: &str) -> Vec<i64> {
         limbo_exec_rows(
             conn,
-            &format!("SELECT id FROM docs WHERE fts_match(content, '{token}') ORDER BY id"),
+            &format!("SELECT id FROM docs WHERE fts_match(content, '{token}') {order}"),
         )
         .into_iter()
         .map(|row| match row.as_slice() {
@@ -74,13 +74,29 @@ mod tests {
         connection_name: &str,
     ) {
         let expected = expected_ids(model, token);
-        let actual = actual_ids(conn, token);
-        assert_eq!(
-            actual,
-            expected,
-            "FTS model mismatch on {connection_name} for token {token:?}; seed={seed}\n{}",
-            helpers::history_tail(history, 40)
-        );
+        let check = |order: &str, expected: &[i64]| {
+            assert_eq!(
+                actual_ids(conn, token, order),
+                expected,
+                "FTS model mismatch on {connection_name} for token {token:?} ({order}); seed={seed}\n{}",
+                helpers::history_tail(history, 40)
+            );
+        };
+        check("ORDER BY id", &expected);
+        // With a LIMIT, the index returns the newest or the oldest matches itself.
+        for limit in [1, 4, expected.len() + 1] {
+            let newest = expected
+                .iter()
+                .rev()
+                .take(limit)
+                .copied()
+                .collect::<Vec<_>>();
+            check(&format!("ORDER BY id DESC LIMIT {limit}"), &newest);
+            check(
+                &format!("ORDER BY id LIMIT {limit}"),
+                &expected[..limit.min(expected.len())],
+            );
+        }
     }
 
     fn execute(conn: &Arc<Connection>, sql: String, history: &mut Vec<String>) {

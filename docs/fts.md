@@ -218,10 +218,34 @@ The FTS index recognizes and optimizes these query patterns:
 | `SELECT fts_score(...) as score FROM t ORDER BY score DESC LIMIT ?` | Score with ORDER BY and LIMIT |
 | `SELECT fts_score(...) as score FROM t WHERE fts_match(...) ORDER BY score DESC LIMIT ?` | Combined score+match with ORDER BY and LIMIT |
 | `SELECT fts_score(...) as score FROM t WHERE fts_match(...) ORDER BY score DESC` | Combined without LIMIT |
+| `SELECT fts_score(...) as score FROM t WHERE fts_match(...) ORDER BY rowid DESC LIMIT ?` | Matches with the largest rowids first (newest first) |
+| `SELECT fts_score(...) as score FROM t WHERE fts_match(...) ORDER BY rowid ASC LIMIT ?` | Matches with the smallest rowids first |
 | `SELECT fts_score(...) as score FROM t WHERE fts_match(...) LIMIT ?` | Combined with LIMIT only |
 | `SELECT fts_score(...) as score FROM t WHERE fts_match(...)` | Combined without ORDER BY or LIMIT |
 | `SELECT * FROM t WHERE fts_match(...) LIMIT ?` | Match filter with LIMIT |
 | `SELECT * FROM t WHERE fts_match(...)` | Match filter only |
+
+### Ordering by rowid
+
+The two rowid patterns match whatever the query selects, with or without
+`fts_score`, and `ORDER BY` on the rowid alias (`id INTEGER PRIMARY KEY`) as
+well as on `rowid`. The index returns the rows already ordered and limited, so
+the query has no sorter:
+
+- The cursor keeps the `LIMIT` hits with the best rowids, which it reads from
+  the `rowid` fast field, without scoring them. `fts_score` is computed
+  afterwards, for the returned rows only, and only if the query selects it.
+- Segments are searched in the order of their largest rowid (smallest for
+  `ASC`), taken from the bounds of the segment's rowid column. Once `LIMIT` hits
+  are held, the search stops at the first segment whose rowids cannot beat the
+  worst of them. When rows are inserted in rowid order, a newest-first query
+  searches only the newest segments.
+
+A condition outside `fts_match`, an `OFFSET`, `NULLS FIRST`/`NULLS LAST` or
+`DISTINCT` makes the planner use an unordered pattern and a sorter instead. To
+page through the matches, put the rowid bound in the query string, which keeps
+the pattern:
+`fts_match(body, 'database AND rowid:<1234') ORDER BY id DESC LIMIT 20`.
 
 ### Function Recognition Mode
 
@@ -258,6 +282,7 @@ The query string passed to `fts_match`/`fts_score` supports Tantivy's QueryParse
 | Prefix search | `data*` | Match terms starting with "data" |
 | Column filter | `title:database` | Match "database" only in title field |
 | Boosting | `title:database^2 body:database` | Boost title matches |
+| Rowid range | `rowid:[100 TO 200}`, `rowid:<100` | Match rows by rowid: `[`/`]` include the bound, `{`/`}` exclude it, `*` leaves it open |
 
 This syntax can be improved on in the future, and maybe eventually we can support some fancy elasticsearch/paradeDB syntax.
 

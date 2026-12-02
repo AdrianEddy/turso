@@ -33,7 +33,7 @@ use crate::{
     schema::IndexColumn,
     storage::btree::CursorTrait,
     translate::collate::CollationSeq,
-    turso_assert, turso_debug_assert,
+    turso_assert, turso_assert_eq, turso_debug_assert,
     types::{IOResult, KeyInfo, SeekKey, SeekOp, SeekResult},
     vdbe::Register,
     Connection, LimboError, Result, Value,
@@ -51,7 +51,7 @@ use tantivy::{
     fastfield::Column,
     index::SegmentId,
     indexer::{AddOperation, SegmentWriter},
-    query::{EnableScoring, Query, Scorer},
+    query::{EnableScoring, Query, Scorer, Weight},
     schema::{
         Field, FieldType, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema,
         TextFieldIndexing, TextOptions,
@@ -914,7 +914,7 @@ impl FtsIndexAttachment {
 
 /// The SQL of the query patterns of an FTS index on `cfg`, more specific
 /// patterns first.
-fn query_pattern_sql(cfg: &IndexMethodConfiguration) -> [String; 7] {
+fn query_pattern_sql(cfg: &IndexMethodConfiguration) -> [String; 9] {
     let cols = cfg
         .columns
         .iter()
@@ -931,13 +931,17 @@ fn query_pattern_sql(cfg: &IndexMethodConfiguration) -> [String; 7] {
         format!("SELECT {score} {fts_match} ORDER BY score DESC LIMIT ?"),
         // 2: combined + ORDER BY DESC (no LIMIT)
         format!("SELECT {score} {fts_match} ORDER BY score DESC"),
-        // 3: combined + LIMIT (no ORDER BY)
+        // 3: combined + ORDER BY rowid DESC + LIMIT (newest first)
+        format!("SELECT {score} {fts_match} ORDER BY rowid DESC LIMIT ?"),
+        // 4: combined + ORDER BY rowid ASC + LIMIT (oldest first)
+        format!("SELECT {score} {fts_match} ORDER BY rowid ASC LIMIT ?"),
+        // 5: combined + LIMIT (no ORDER BY)
         format!("SELECT {score} {fts_match} LIMIT ?"),
-        // 4: combined (no ORDER BY, no LIMIT)
+        // 6: combined (no ORDER BY, no LIMIT)
         format!("SELECT {score} {fts_match}"),
-        // 5: match + LIMIT
+        // 7: match + LIMIT
         format!("SELECT * FROM {table} WHERE fts_match({cols}, ?) LIMIT ?"),
-        // 6: match (no LIMIT)
+        // 8: match (no LIMIT)
         format!("SELECT * FROM {table} WHERE fts_match({cols}, ?)"),
     ]
 }
@@ -1058,10 +1062,12 @@ impl IndexMethodAttachment for FtsIndexAttachment {
 const FTS_PATTERN_SCORE: i64 = 0;
 const FTS_PATTERN_COMBINED_ORDERED_LIMIT: i64 = 1;
 const FTS_PATTERN_COMBINED_ORDERED: i64 = 2;
-const FTS_PATTERN_COMBINED_LIMIT: i64 = 3;
-const FTS_PATTERN_COMBINED: i64 = 4;
-pub(crate) const FTS_PATTERN_MATCH_LIMIT: i64 = 5;
-pub(crate) const FTS_PATTERN_MATCH: i64 = 6;
+const FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT: i64 = 3;
+const FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT: i64 = 4;
+const FTS_PATTERN_COMBINED_LIMIT: i64 = 5;
+const FTS_PATTERN_COMBINED: i64 = 6;
+pub(crate) const FTS_PATTERN_MATCH_LIMIT: i64 = 7;
+pub(crate) const FTS_PATTERN_MATCH: i64 = 8;
 
 fn bounded_query_limit(limit: Option<i64>, live_docs: u64) -> usize {
     let live_docs = usize::try_from(live_docs).unwrap_or(usize::MAX);
@@ -1221,6 +1227,14 @@ impl FtsHitStream {
     }
 }
 
+/// The hits of a rowid-ordered query are collected without scores. This is
+/// what scoring them takes: the weight that matched them, and the searcher
+/// whose segments the hits' addresses point into.
+struct UnscoredHits {
+    searcher: Searcher,
+    weight: Box<dyn Weight>,
+}
+
 /// Cursor for executing FTS operations (queries, inserts, deletes).
 ///
 /// A write cursor never opens a Tantivy `IndexWriter`: it buffers documents
@@ -1305,6 +1319,8 @@ pub struct FtsCursor {
     // Query iteration.
     current_hits: Vec<(f32, DocAddress, i64)>,
     streaming_hits: Option<FtsHitStream>,
+    /// Set while the hits of a rowid-ordered query have no scores yet.
+    unscored_hits: Option<UnscoredHits>,
     hit_pos: usize,
     current_pattern: i64,
 }
@@ -1367,6 +1383,7 @@ impl FtsCursor {
             holds_writer_slot: false,
             current_hits: Vec::new(),
             streaming_hits: None,
+            unscored_hits: None,
             hit_pos: 0,
             current_pattern: FTS_PATTERN_SCORE,
         }
@@ -2687,6 +2704,7 @@ impl FtsCursor {
         self.backing = None;
         self.current_hits.clear();
         self.streaming_hits = None;
+        self.unscored_hits = None;
         self.hit_pos = 0;
         self.probe_only = false;
         self.opening_for_write = false;
@@ -3299,7 +3317,9 @@ impl IndexMethodCursor for FtsCursor {
             FTS_PATTERN_SCORE
             | FTS_PATTERN_MATCH_LIMIT
             | FTS_PATTERN_COMBINED_LIMIT
-            | FTS_PATTERN_COMBINED_ORDERED_LIMIT => Some(if values.len() > 2 {
+            | FTS_PATTERN_COMBINED_ORDERED_LIMIT
+            | FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT
+            | FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT => Some(if values.len() > 2 {
                 // Coerce with the same rules as a plain LIMIT (MustBeInt):
                 // numeric text and integral reals become integers; anything
                 // else is a datatype mismatch, never a silent default.
@@ -3339,6 +3359,7 @@ impl IndexMethodCursor for FtsCursor {
 
         self.current_hits.clear();
         self.streaming_hits = None;
+        self.unscored_hits = None;
         self.hit_pos = 0;
         let query_str = match values[1].get_value() {
             Value::Null => return Ok(IOResult::Done(false)),
@@ -3423,6 +3444,35 @@ impl IndexMethodCursor for FtsCursor {
         let limit = bounded_query_limit(limit_raw, searcher.num_docs());
         if limit == 0 {
             return Ok(IOResult::Done(false));
+        }
+
+        let rowid_order = match pattern_idx {
+            FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT => Some(SortOrder::Desc),
+            FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT => Some(SortOrder::Asc),
+            _ => None,
+        };
+        if let Some(order) = rowid_order {
+            // Collect with the weight that scores the hits. Without scores,
+            // Tantivy matches a phrase of three or more terms with slop more
+            // loosely, so the rows would differ from those of the scored
+            // patterns, and scoring would not find some of the hits.
+            let weight = query
+                .weight(EnableScoring::enabled_from_searcher(searcher))
+                .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
+            collect_rowid_ordered_hits(
+                searcher,
+                &self.rowid_readers,
+                weight.as_ref(),
+                limit,
+                order,
+                &mut self.current_hits,
+            )?;
+            // Scores are computed only if a result column asks for one.
+            self.unscored_hits = Some(UnscoredHits {
+                searcher: searcher.clone(),
+                weight,
+            });
+            return Ok(IOResult::Done(!self.current_hits.is_empty()));
         }
 
         // Unordered patterns can walk Tantivy's per-segment scorers directly.
@@ -3594,7 +3644,17 @@ impl IndexMethodCursor for FtsCursor {
             | FTS_PATTERN_COMBINED
             | FTS_PATTERN_COMBINED_LIMIT
             | FTS_PATTERN_COMBINED_ORDERED
-            | FTS_PATTERN_COMBINED_ORDERED_LIMIT => {
+            | FTS_PATTERN_COMBINED_ORDERED_LIMIT
+            | FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT
+            | FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT => {
+                if let Some(unscored) = &self.unscored_hits {
+                    score_hits(
+                        &unscored.searcher,
+                        unscored.weight.as_ref(),
+                        &mut self.current_hits,
+                    )?;
+                    self.unscored_hits = None;
+                }
                 // For fts_score and combined patterns, return the actual score
                 let score = if let Some(stream) = &self.streaming_hits {
                     stream.current.map(|(score, _)| score).ok_or_else(|| {
@@ -3862,6 +3922,8 @@ impl IndexMethodCursor for FtsCursor {
             context.pattern_idx as i64,
             FTS_PATTERN_SCORE
                 | FTS_PATTERN_COMBINED_ORDERED_LIMIT
+                | FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT
+                | FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT
                 | FTS_PATTERN_COMBINED_LIMIT
                 | FTS_PATTERN_MATCH_LIMIT
         ) {
@@ -3884,13 +3946,22 @@ impl IndexMethodCursor for FtsCursor {
             context.pattern_idx as i64,
             FTS_PATTERN_SCORE | FTS_PATTERN_COMBINED_ORDERED_LIMIT | FTS_PATTERN_COMBINED_ORDERED
         );
+        let rowid_ordered = matches!(
+            context.pattern_idx as i64,
+            FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT | FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT
+        );
         let streaming_limit = matches!(
             context.pattern_idx as i64,
             FTS_PATTERN_COMBINED_LIMIT | FTS_PATTERN_MATCH_LIMIT
         );
+        // Rowid-ordered patterns score only the rows they return, and only
+        // when a result column asks for the score.
         let scores_matches = !matches!(
             context.pattern_idx as i64,
-            FTS_PATTERN_MATCH | FTS_PATTERN_MATCH_LIMIT
+            FTS_PATTERN_MATCH
+                | FTS_PATTERN_MATCH_LIMIT
+                | FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT
+                | FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT
         );
         let visited_matches = if streaming_limit {
             estimated_rows
@@ -3913,8 +3984,8 @@ impl IndexMethodCursor for FtsCursor {
         //   resident in the shared byte cache make the load warm.
         // - Base cost: logarithmic in vocabulary size (approximated by table size)
         // - Posting traversal: stops at LIMIT for unordered streaming patterns
-        // - Scoring: omitted for MATCH-only patterns
-        // - Top-k materialization: required only for global score ordering
+        // - Scoring: omitted for MATCH-only and rowid-ordered patterns
+        // - Top-k materialization: required for global score or rowid ordering
         let retained_bytes = self.shared.segment_bytes.lock().total_bytes();
         const ESTIMATED_INDEX_BYTES_PER_ROW: f64 = 64.0;
         const PAGE_BYTES: f64 = 4096.0;
@@ -3927,7 +3998,7 @@ impl IndexMethodCursor for FtsCursor {
         let base_cost = context.base_table_rows.max(1.0).ln() * 10.0;
         let traversal_cost = visited_matches as f64 * 0.05;
         let scoring_cost = scored_matches as f64 * 0.05;
-        let materialization_cost = if globally_ranked {
+        let materialization_cost = if globally_ranked || rowid_ordered {
             estimated_rows as f64 * 0.05
         } else {
             0.0
@@ -3986,6 +4057,149 @@ impl IndexMethodCursor for FtsCursor {
             merge_segments_skipped: Some(stats.merge_segments_skipped.load(Ordering::Relaxed)),
         }))
     }
+}
+
+/// Collects into `hits`, best first, the `limit` (at least 1) live hits of
+/// `weight` with the largest rowids (`SortOrder::Desc`) or the smallest
+/// (`SortOrder::Asc`), each with a score of 0.
+///
+/// Segments are visited from the one whose rowids reach furthest in that
+/// order. Once `limit` hits are held, a segment whose rowid range ends at or
+/// before the last of them cannot add a hit, and neither can the segments
+/// after it, so the search stops there. When rows are inserted in rowid
+/// order, the newest hits are in the newest segments, and a newest-first
+/// query searches only those. The older segments are still loaded with the
+/// snapshot, but their postings are never traversed.
+fn collect_rowid_ordered_hits(
+    searcher: &Searcher,
+    rowid_readers: &[Column<i64>],
+    weight: &dyn Weight,
+    limit: usize,
+    order: SortOrder,
+    hits: &mut Vec<(f32, DocAddress, i64)>,
+) -> Result<()> {
+    // A rank that is larger for a better rowid. `!rowid` reverses the order of
+    // every i64 without overflow and, like the identity, is its own inverse,
+    // so `rank` also turns a rank back into its rowid.
+    let rank = |rowid: i64| match order {
+        SortOrder::Asc => !rowid,
+        SortOrder::Desc => rowid,
+    };
+    // The best rank each segment can hold. The bounds of a rowid column also
+    // count deleted documents, so they never understate it.
+    let mut segments: Vec<(i64, u32)> = rowid_readers
+        .iter()
+        .zip(0u32..)
+        .map(|(rowids, segment_ord)| {
+            let bound = match order {
+                SortOrder::Asc => rowids.min_value(),
+                SortOrder::Desc => rowids.max_value(),
+            };
+            (rank(bound), segment_ord)
+        })
+        .collect();
+    segments.sort_unstable_by(|a, b| b.cmp(a));
+
+    // The best hits so far, in no order. When `best` holds `2 * limit` hits,
+    // `keep_best_hits` keeps the `limit` best, and the rank of the worst of
+    // them becomes the rank that a later hit has to beat. That is one
+    // selection per `limit` hits, where a heap would reorder itself for
+    // nearly every hit of a newest-first query over rows inserted in rowid
+    // order, as each hit beats the ones before it. `best` grows with the
+    // hits, since `limit` can be as large as the number of documents.
+    let capacity = limit.saturating_mul(2);
+    let mut best: Vec<(i64, DocAddress)> = Vec::new();
+    let mut worst: Option<i64> = None;
+    for (segment_bound, segment_ord) in segments {
+        // The check below needs the rank to beat after all the hits of the
+        // segments visited so far.
+        if best.len() >= limit {
+            worst = Some(keep_best_hits(&mut best, limit));
+        }
+        if worst.is_some_and(|worst| segment_bound <= worst) {
+            break;
+        }
+        let segment_reader = searcher.segment_reader(segment_ord);
+        let rowids = &rowid_readers[segment_ord as usize];
+        let alive = segment_reader.alive_bitset();
+        let mut missing_rowid = false;
+        weight
+            .for_each_no_score(segment_reader, &mut |docs| {
+                for &doc_id in docs {
+                    if alive.is_some_and(|alive| alive.is_deleted(doc_id)) {
+                        continue;
+                    }
+                    let Some(rowid) = rowids.first(doc_id) else {
+                        missing_rowid = true;
+                        continue;
+                    };
+                    let hit_rank = rank(rowid);
+                    if worst.is_some_and(|worst| hit_rank <= worst) {
+                        continue;
+                    }
+                    if best.len() == capacity {
+                        worst = Some(keep_best_hits(&mut best, limit));
+                    }
+                    best.push((hit_rank, DocAddress::new(segment_ord, doc_id)));
+                }
+            })
+            .map_err(|e| LimboError::InternalError(format!("FTS scorer error: {e}")))?;
+        if missing_rowid {
+            return Err(LimboError::InternalError(
+                "FTS: rowid fast field missing value".into(),
+            ));
+        }
+    }
+    if best.len() > limit {
+        keep_best_hits(&mut best, limit);
+    }
+    best.sort_unstable_by(|a, b| b.cmp(a));
+    hits.extend(
+        best.into_iter()
+            .map(|(hit_rank, address)| (0.0, address, rank(hit_rank))),
+    );
+    Ok(())
+}
+
+/// Keeps the `limit` hits of `best` with the largest ranks, in no order, and
+/// returns the smallest rank among them. `best` holds at least `limit` hits,
+/// and `limit` is at least 1.
+fn keep_best_hits(best: &mut Vec<(i64, DocAddress)>, limit: usize) -> i64 {
+    best.select_nth_unstable_by(limit - 1, |a, b| b.cmp(a));
+    best.truncate(limit);
+    best[limit - 1].0
+}
+
+/// Scores the hits of a rowid-ordered query, which `weight` matched in
+/// `searcher`'s segments.
+fn score_hits(
+    searcher: &Searcher,
+    weight: &dyn Weight,
+    hits: &mut [(f32, DocAddress, i64)],
+) -> Result<()> {
+    // A scorer only moves forward, so visit the hits in document order,
+    // segment by segment, with one scorer per segment.
+    let mut by_address: Vec<(DocAddress, usize)> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, address, _))| (address, i))
+        .collect();
+    by_address.sort_unstable();
+    for segment_hits in by_address.chunk_by(|(a, _), (b, _)| a.segment_ord == b.segment_ord) {
+        let mut scorer = weight
+            .scorer(searcher.segment_reader(segment_hits[0].0.segment_ord), 1.0)
+            .map_err(|e| LimboError::InternalError(format!("FTS scorer error: {e}")))?;
+        for &(address, i) in segment_hits {
+            let doc_id = scorer.seek(address.doc_id);
+            turso_assert_eq!(
+                doc_id,
+                address.doc_id,
+                "FTS: the weight that matched a hit must score it"
+            );
+            hits[i].0 = scorer.score();
+        }
+    }
+    Ok(())
 }
 
 fn add_json_value(

@@ -870,6 +870,100 @@ fn query_rowid_readers_follow_cached_searcher_order_and_snapshot() {
     );
 }
 
+#[test]
+fn rowid_ordered_patterns_return_live_hits_in_rowid_order_with_scores() {
+    let attachment = test_attachment();
+    // The segments' rowid ranges overlap, and the largest rowid, 900, is
+    // deleted, so the first segment's bound promises more than it holds.
+    let (mut first, _) = build_and_load_segment(
+        &attachment,
+        &[(900, "alpha"), (-3, "alpha beta"), (40, "beta")],
+    );
+    first.deleted.insert(0);
+    let (second, _) = build_and_load_segment(
+        &attachment,
+        &[(10, "alpha alpha"), (700, "alpha"), (-50, "alpha gamma")],
+    );
+    let (third, _) = build_and_load_segment(&attachment, &[(5, "alpha")]);
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.segments = vec![first, second, third];
+    cursor.ensure_searcher().unwrap();
+
+    let mut newest_first = query_hits(&mut cursor, FTS_PATTERN_COMBINED, "alpha", -1);
+    newest_first.sort_by_key(|hit| std::cmp::Reverse(hit.0));
+    assert_eq!(
+        newest_first.iter().map(|hit| hit.0).collect::<Vec<_>>(),
+        [700, 10, 5, -3, -50]
+    );
+    let oldest_first: Vec<_> = newest_first.iter().rev().cloned().collect();
+    for limit in [1, 2, 4, 5, 6, -1] {
+        let rows = usize::try_from(limit).map_or(5, |limit| limit.min(5));
+        assert_eq!(
+            query_hits(
+                &mut cursor,
+                FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT,
+                "alpha",
+                limit
+            ),
+            newest_first[..rows],
+            "newest first, LIMIT {limit}"
+        );
+        assert_eq!(
+            query_hits(
+                &mut cursor,
+                FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT,
+                "alpha",
+                limit
+            ),
+            oldest_first[..rows],
+            "oldest first, LIMIT {limit}"
+        );
+    }
+    assert!(query_hits(
+        &mut cursor,
+        FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT,
+        "alpha",
+        0
+    )
+    .is_empty());
+    assert!(query_hits(
+        &mut cursor,
+        FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT,
+        "delta",
+        3
+    )
+    .is_empty());
+}
+
+#[test]
+fn rowid_ordered_patterns_match_a_sloppy_phrase_as_the_scored_patterns_do() {
+    let attachment = test_attachment();
+    // The second document needs a slop of 2. Without scores, Tantivy matches
+    // it anyway: for a phrase of three or more terms, its check of the last
+    // term does not count the slop that the earlier terms used.
+    let (segment, _) = build_and_load_segment(
+        &attachment,
+        &[(1, "alpha beta gamma"), (2, "alpha x beta x gamma")],
+    );
+    let mut cursor = FtsCursor::new(&attachment);
+    cursor.segments = vec![segment];
+    cursor.ensure_searcher().unwrap();
+
+    let query = "\"alpha beta gamma\"~1";
+    let scored = query_hits(&mut cursor, FTS_PATTERN_COMBINED, query, -1);
+    assert_eq!(scored.iter().map(|hit| hit.0).collect::<Vec<_>>(), [1]);
+    for pattern in [
+        FTS_PATTERN_COMBINED_ROWID_DESC_LIMIT,
+        FTS_PATTERN_COMBINED_ROWID_ASC_LIMIT,
+    ] {
+        assert_eq!(
+            query_hits(&mut cursor, pattern, query, 5),
+            scored,
+            "pattern {pattern}"
+        );
+    }
+}
+
 fn query_hits(cursor: &mut FtsCursor, pattern: i64, query: &str, limit: i64) -> Vec<(i64, Value)> {
     let values = [
         Register::Value(Value::from_i64(pattern)),

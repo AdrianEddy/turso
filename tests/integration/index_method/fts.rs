@@ -48,8 +48,8 @@ fn collected(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
 
 /// An FTS pattern with LIMIT applies the LIMIT to the matches it gives out, so it cannot serve a
 /// query whose aggregate or DISTINCT comes before the LIMIT: the aggregate counts every match, and
-/// the DISTINCT keeps every category. Joined with a table of one row, the queries return the same
-/// rows through the planner for joins.
+/// the DISTINCT keeps every category, with or without `ORDER BY id`. Joined with a table of one
+/// row, the queries return the same rows through the planner for joins.
 #[test]
 fn fts_limit_applies_after_aggregates_and_distinct() {
     let conn = documents_in_categories();
@@ -62,13 +62,18 @@ fn fts_limit_applies_after_aggregates_and_distinct() {
             vec![vec![Value::from_i64(20)]],
             "{tables}"
         );
-        let mut categories = collected(&conn, &format!("SELECT DISTINCT cat {matching} LIMIT 2"));
-        categories.sort_by_key(|row| row[0].as_int());
-        assert_eq!(
-            categories,
-            vec![vec![Value::from_i64(0)], vec![Value::from_i64(1)]],
-            "{tables}"
-        );
+        for order_by in ["", "ORDER BY id"] {
+            let mut categories = collected(
+                &conn,
+                &format!("SELECT DISTINCT cat {matching} {order_by} LIMIT 2"),
+            );
+            categories.sort_by_key(|row| row[0].as_int());
+            assert_eq!(
+                categories,
+                vec![vec![Value::from_i64(0)], vec![Value::from_i64(1)]],
+                "{tables} {order_by}"
+            );
+        }
     }
 }
 

@@ -3996,6 +3996,85 @@ fn fts_argument_dependencies_fixture(tmp_db: &TempDatabase) -> Arc<turso_core::C
     conn
 }
 
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn fts_order_by_rowid_limit_uses_the_index_without_a_sorter(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX fx ON d USING fts(body)",
+        "INSERT INTO d VALUES (1, 'x'), (2, 'x y'), (3, 'y')",
+        "CREATE TABLE shadow(rowid TEXT, body TEXT)",
+        "CREATE INDEX shadow_fx ON shadow USING fts(body)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for query in [
+        "SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 2",
+        "SELECT * FROM d WHERE fts_match(body, 'x') ORDER BY rowid DESC LIMIT 2",
+        "SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id LIMIT 2",
+        "SELECT id, fts_score(body, 'x') FROM d WHERE fts_match(body, 'x') ORDER BY id ASC LIMIT 2",
+        "SELECT id FROM d WHERE body MATCH 'x AND rowid:[1 TO 3}' ORDER BY id DESC LIMIT 2",
+        "SELECT rowid FROM shadow WHERE fts_match(body, 'x') ORDER BY _rowid_ DESC LIMIT 2",
+    ] {
+        let plan = limbo_exec_rows(&conn, &format!("EXPLAIN QUERY PLAN {query}"));
+        assert_that!(plan)
+            .named(query)
+            .has_step_containing("QUERY INDEX METHOD fts")
+            .has_no_step_containing("FOR ORDER BY");
+    }
+    // These sort every match instead, with a sorter or a temporary B-tree
+    // (`USE SORTER FOR ORDER BY`, `USE TEMP B-TREE FOR ORDER BY`). In
+    // `shadow`, `rowid` names an ordinary column.
+    for query in [
+        "SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 2 OFFSET 1",
+        "SELECT id FROM d WHERE fts_match(body, 'x') AND id > 1 ORDER BY id DESC LIMIT 2",
+        "SELECT id FROM d WHERE fts_match(body, 'x') ORDER BY id DESC NULLS LAST LIMIT 2",
+        "SELECT DISTINCT body FROM d WHERE fts_match(body, 'x') ORDER BY id DESC LIMIT 2",
+        "SELECT rowid FROM shadow WHERE fts_match(body, 'x') ORDER BY rowid DESC LIMIT 2",
+    ] {
+        let plan = limbo_exec_rows(&conn, &format!("EXPLAIN QUERY PLAN {query}"));
+        assert_that!(plan)
+            .named(query)
+            .has_step_containing("QUERY INDEX METHOD fts")
+            .has_step_containing("FOR ORDER BY");
+    }
+}
+
+/// A rowid-ordered query scores only the rows it returns, with the scores of
+/// the query that scores every match.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[turso_macros::test]
+fn fts_order_by_rowid_limit_scores_the_rows_it_returns(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    for sql in [
+        "CREATE TABLE d(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX fx ON d USING fts(body)",
+        "INSERT INTO d VALUES (1, 'x'), (4, 'x x y'), (6, 'z')",
+        "INSERT INTO d VALUES (2, 'x y y'), (5, 'y')",
+        "INSERT INTO d VALUES (3, 'x x x')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // The first projection is the pattern's score column; the second reads
+    // the score inside an expression.
+    for score in ["fts_score(body, 'x y')", "-fts_score(body, 'x y')"] {
+        for order in ["DESC", "ASC"] {
+            let every_match = format!(
+                "SELECT id, {score} FROM d WHERE fts_match(body, 'x y') ORDER BY id {order}"
+            );
+            let expected = limbo_exec_rows(&conn, &every_match);
+            assert_that!(expected.clone())
+                .named(&every_match)
+                .has_length(5);
+            let top = format!("{every_match} LIMIT 3");
+            assert_that!(limbo_exec_rows(&conn, &top))
+                .named(&top)
+                .is_equal_to(expected[..3].to_vec());
+        }
+    }
+}
+
 /// Test that FTS works with JOINS
 /// This tests the removal of the single-table restriction for custom index methods.
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
