@@ -720,9 +720,7 @@ impl Drop for Connection {
             });
 
             // if connection wasn't properly closed, decrement the connection counter
-            self.db
-                .n_connections
-                .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+            self.db.connection_closed();
         }
     }
 }
@@ -2273,6 +2271,12 @@ impl Connection {
         }
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
+        // The temporary database has no other connection, so this is its last
+        // connection closing: empty its FTS cache as `connection_closed` does
+        // for the main database. The rest of it goes with the connection.
+        if let Some(temp) = self.temp.database.read().as_ref() {
+            temp.db.fts_cache.clear();
+        }
 
         let is_memory_db = is_memory_like(&self.db.path);
         // For MVCC the shutdown checkpoint only fsyncs the WAL, which is needed only while
@@ -2281,7 +2285,7 @@ impl Connection {
             wal.should_checkpoint_on_close()
                 && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
         });
-        if self.db.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
+        if self.db.connection_closed()
             && !self.db.is_readonly()
             && !is_memory_db
             && should_checkpoint_on_close

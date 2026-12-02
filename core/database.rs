@@ -903,7 +903,7 @@ pub struct Database<
     pub(crate) n_connections: AtomicUsize,
     /// The FTS segments and searchers that this database keeps between
     /// statements for all its connections and FTS indexes, within
-    /// `PRAGMA fts_cache_size`.
+    /// `PRAGMA fts_cache_size`. Emptied when the last connection closes.
     pub(crate) fts_cache: Arc<crate::index_method::FtsCache>,
     /// Process-unique id minted at construction. Unlike the `Arc`'s heap
     /// address, this can never repeat within a process, so detach/reattach
@@ -3129,6 +3129,29 @@ impl Database {
         // add built-in extensions symbols to the connection to prevent having to load each time
         conn.syms.write().extend(&builtin_syms);
         Ok(conn)
+    }
+
+    /// Counts a connection that closed or was dropped. Returns true for the
+    /// last connection, after emptying the FTS cache: no connection is left
+    /// to reuse it, and the database can stay open long after.
+    ///
+    /// A connection can open meanwhile. `new_connection` counts it before it
+    /// can use the cache, and each use takes the lock of the cache, so the
+    /// count read again under that lock includes every connection that used
+    /// the cache before, and a connection that uses it later finds it empty.
+    pub(crate) fn connection_closed(&self) -> bool {
+        let last = self
+            .n_connections
+            .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst)
+            == 1;
+        if last {
+            self.fts_cache.clear_if(|| {
+                self.n_connections
+                    .load(crate::sync::atomic::Ordering::SeqCst)
+                    == 0
+            });
+        }
+        last
     }
 
     pub fn is_readonly(&self) -> bool {

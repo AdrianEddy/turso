@@ -72,6 +72,10 @@ impl FtsCache {
         self.limit
             .store(limit, std::sync::atomic::Ordering::Relaxed);
     }
+
+    pub(crate) fn clear(&self) {}
+
+    pub(crate) fn clear_if(&self, _unused: impl FnOnce() -> bool) {}
 }
 
 /// index method "entry point" which can create attachment of the method to the table with given configuration

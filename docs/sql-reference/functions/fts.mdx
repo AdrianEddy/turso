@@ -391,7 +391,9 @@ A statement that reads an FTS index loads all segments of the index into memory.
 statements, the database keeps the segments of its FTS indexes for the statements that come
 later, up to [`PRAGMA fts_cache_size`](/docs/sql-reference/pragmas#fts_cache_size) bytes for all
 the indexes together (192 MiB by default). An index that is larger than the limit is loaded
-again by each statement that reads it.
+again by each statement that reads it. When the last connection to the database closes,
+the database frees the cached segments. To keep them between uses, keep a connection to the
+database open.
 
 ```sql
 PRAGMA fts_cache_size = 536870912;   -- keep up to 512 MiB of FTS segments

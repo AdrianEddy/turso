@@ -137,6 +137,23 @@ impl FtsCache {
         });
     }
 
+    /// Removes every entry. The limit does not change.
+    pub(crate) fn clear(&self) {
+        self.update(CacheState::remove_all);
+    }
+
+    /// Removes every entry if `unused` returns true. `unused` runs under the
+    /// lock that every use of the cache takes, so for each use that came
+    /// before, it sees what the user did before that use, and each use that
+    /// comes after finds what `unused` decided. The limit does not change.
+    pub(crate) fn clear_if(&self, unused: impl FnOnce() -> bool) {
+        self.update(|state| {
+            if unused() {
+                state.remove_all();
+            }
+        });
+    }
+
     /// The bytes of all cached segments.
     #[cfg(any(test, feature = "test_helper"))]
     pub(super) fn retained_bytes(&self) -> usize {

@@ -647,12 +647,15 @@ the size of the indexes that you search, or larger, to keep searches fast; set i
 keep nothing.
 
 The setting belongs to the database, so every connection to it reads and changes the same
-value. Lowering it removes cached segments at once.
+value. Lowering it removes cached segments at once. When the last connection to the
+database closes, the database removes everything from the cache and keeps the setting. To
+keep the cache between uses, keep a connection to the database open.
 
 Each database has its own limit: `PRAGMA temp.fts_cache_size` and `PRAGMA aux.fts_cache_size`
 read or set the limit of the temporary database of the connection and of the attached database
 `aux`. As in SQLite, naming `temp` creates the temporary database if the connection has none
-yet.
+yet. The connections that attach a database do not count as its connections, and the temporary
+database empties its cache when its connection closes.
 
 ```sql
 PRAGMA fts_cache_size;               -- 201326592

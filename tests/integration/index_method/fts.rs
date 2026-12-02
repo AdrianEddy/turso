@@ -504,6 +504,59 @@ fn fts_cache_size_lowering_trims_now() {
     assert_eq!(stats.cached_connection_count, Some(1));
 }
 
+/// The database empties its FTS cache when its last connection closes, or is dropped without
+/// close(), and `PRAGMA fts_cache_size` keeps its value. The next query loads the index again.
+/// The temporary database of a connection has no other connection, so it empties its cache when
+/// that connection closes.
+#[cfg(feature = "test_helper")]
+#[test]
+fn fts_last_connection_close_clears_caches() {
+    let tmp_db = crate::common::TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let first = tmp_db.connect_limbo();
+    let second = tmp_db.connect_limbo();
+    table_in_segments(&first, "docs", 2);
+    first.execute("PRAGMA fts_cache_size = 100000000").unwrap();
+    assert_eq!(count_matches(&first, "docs"), 200);
+    let docs = fts_attachment(&first, "docs");
+    let cached = cache_stats(&docs).cached_bytes.unwrap();
+    assert!(cached > 0);
+    first
+        .execute("CREATE TEMP TABLE scratch(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    first
+        .execute("CREATE INDEX temp.scratch_fts ON scratch USING fts(body)")
+        .unwrap();
+    first
+        .execute("INSERT INTO scratch VALUES (1, 'common word')")
+        .unwrap();
+    assert_eq!(count_matches(&first, "scratch"), 1);
+    let scratch = temp_fts_attachment(&first, "scratch");
+    assert!(cache_stats(&scratch).cached_bytes.unwrap() > 0);
+
+    second.close().unwrap();
+    assert_eq!(cache_stats(&docs).cached_bytes, Some(cached));
+    assert!(cache_stats(&scratch).cached_bytes.unwrap() > 0);
+
+    first.close().unwrap();
+    let stats = cache_stats(&docs);
+    assert_eq!(stats.cached_bytes, Some(0));
+    assert_eq!(stats.cached_connection_count, Some(0));
+    assert_eq!(cache_stats(&scratch).cached_bytes, Some(0));
+
+    let third = tmp_db.connect_limbo();
+    assert_eq!(
+        collected(&third, "PRAGMA fts_cache_size"),
+        vec![vec![Value::from_i64(100_000_000)]]
+    );
+    assert_eq!(count_matches(&third, "docs"), 200);
+    assert!(cache_stats(&docs).cached_bytes.unwrap() > 0);
+
+    drop(third);
+    assert_eq!(cache_stats(&docs).cached_bytes, Some(0));
+}
+
 /// Creates `table` with an FTS index on `body`, and fills it with `segments` statements of 100
 /// documents that each contain 'common'. Each statement writes one segment, unless a merge of
 /// the write path combines them.
