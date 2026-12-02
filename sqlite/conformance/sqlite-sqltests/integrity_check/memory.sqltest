@@ -58,6 +58,65 @@ expect {
     integrity_check
 }
 
+# The table-valued forms take SQLite's arguments, a table name and then a
+# schema, and their hidden arg and schema columns return them. Their first
+# argument is always a table name, even a number, and NULL leaves it out.
+# They find a schema table as the pragma does.
+test pragma-functions-table-argument {
+    CREATE TABLE t1(a UNIQUE);
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t3(a UNIQUE);
+    SELECT * FROM pragma_integrity_check('t1');
+    SELECT quick_check FROM pragma_quick_check('t3');
+    SELECT * FROM pragma_integrity_check('t3', 'aux');
+    SELECT * FROM pragma_quick_check WHERE arg = 't1';
+    SELECT * FROM pragma_integrity_check(NULL);
+    SELECT integrity_check, arg, schema FROM pragma_integrity_check('t3', 'aux');
+    SELECT arg, schema FROM pragma_quick_check('t1');
+    SELECT * FROM pragma_integrity_check('sqlite_temp_master');
+}
+expect {
+    ok
+    ok
+    ok
+    ok
+    ok
+    ok|t3|aux
+    t1|
+    ok
+}
+
+test pragma-functions-number-argument-is-a-table-name {
+    SELECT * FROM pragma_integrity_check(5);
+}
+expect error {
+    no such table: 5
+}
+
+test pragma-functions-temp-schema-table-argument-in-main {
+    SELECT * FROM pragma_integrity_check('sqlite_temp_master', 'main');
+}
+expect error {
+    no such table: main\.sqlite_temp_master
+}
+
+# With a schema argument, the table must be in that database. An unknown
+# schema fails too, with the message of each engine
+test pragma-functions-schema-argument-limits-the-lookup {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE t1(a);
+    SELECT * FROM pragma_integrity_check('t1', 'aux');
+}
+expect error {
+    no such table: aux\.t1
+}
+
+test pragma-functions-unknown-schema-argument {
+    SELECT * FROM pragma_integrity_check('t1', 'nope');
+}
+expect error {
+}
+
 # Test integrity_check with a simple table
 @cross-check-integrity
 test integrity-check-simple-table {

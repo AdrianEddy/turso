@@ -421,7 +421,7 @@ impl<'a> CatalogContext<'a> {
         .then(|| NamespaceRef::root_of(crate::MAIN_DB_ID))
     }
 
-    fn namespace_of_schema_table(table_name: &str) -> Option<NamespaceRef> {
+    pub(crate) fn namespace_of_schema_table(table_name: &str) -> Option<NamespaceRef> {
         if table_name.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME)
             || table_name.eq_ignore_ascii_case(crate::schema::TEMP_SCHEMA_TABLE_NAME_ALT)
         {

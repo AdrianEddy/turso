@@ -695,6 +695,10 @@ one that does not start with a digit, names a table. Without a schema name, the 
 looked up as a query looks it up, and the check reads the database that has it. A view or
 a virtual table has no B-tree, so its check returns `ok`.
 
+The table-valued form takes the table name and then the schema name, as in
+`SELECT * FROM pragma_integrity_check('t1', 'aux')`. Its first argument is always a table
+name, even a number, as in SQLite.
+
 For custom index methods, this checks the structure of their backing B-trees.
 It does not compare their custom records with table rows as it does for ordinary indexes.
 

@@ -5,6 +5,7 @@ use crate::util::{escape_sql_string_literal, normalize_ident, quote_identifier};
 use crate::vtab::column_definition;
 use crate::{Completion, Connection, IOResult, LimboError, Statement, StepResult, Value};
 use bitflags::bitflags;
+use std::borrow::Cow;
 use strum::IntoEnumIterator;
 use turso_ext::{ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, ResultCode};
 
@@ -158,11 +159,19 @@ pub fn pragma_for(pragma: &PragmaName) -> Pragma {
             &["busy_timeout"],
         ),
         IntegrityCheck => Pragma::new(
-            PragmaFlags::NeedSchema | PragmaFlags::ReadOnly | PragmaFlags::Result0,
+            PragmaFlags::NeedSchema
+                | PragmaFlags::ReadOnly
+                | PragmaFlags::Result0
+                | PragmaFlags::Result1
+                | PragmaFlags::SchemaOpt,
             &["integrity_check"],
         ),
         QuickCheck => Pragma::new(
-            PragmaFlags::NeedSchema | PragmaFlags::ReadOnly | PragmaFlags::Result0,
+            PragmaFlags::NeedSchema
+                | PragmaFlags::ReadOnly
+                | PragmaFlags::Result0
+                | PragmaFlags::Result1
+                | PragmaFlags::SchemaOpt,
             &["quick_check"],
         ),
         CaptureDataChangesConn | UnstableCaptureDataChangesConn => Pragma::new(
@@ -334,6 +343,7 @@ impl PragmaVirtualTable {
             conn,
             stmt: None,
             arg: None,
+            schema: None,
             visible_column_count: self.visible_column_count,
             max_arg_count: self.max_arg_count,
             has_pragma_arg: self.has_pragma_arg,
@@ -406,6 +416,7 @@ pub struct PragmaVirtualTableCursor {
     conn: Arc<Connection>,
     stmt: Option<Statement>,
     arg: Option<String>,
+    schema: Option<String>,
     visible_column_count: usize,
     max_arg_count: usize,
     has_pragma_arg: bool,
@@ -454,30 +465,45 @@ impl PragmaVirtualTableCursor {
             return Ok(value);
         }
 
+        // The hidden columns return the arguments, as SQLite's pragmaVtabColumn
+        // returns azArg: the table argument, then the schema. A pragma without
+        // the table argument, such as synchronous, has only the schema column,
+        // and it reads NULL, as in SQLite.
         let value = match idx - self.visible_column_count {
-            0 => self
-                .arg
-                .as_ref()
-                .map_or(Value::Null, |arg| Value::from_text(arg.to_string())),
-            _ => Value::Null,
+            0 => &self.arg,
+            _ => &self.schema,
         };
-        Ok(value)
+        Ok(value
+            .as_ref()
+            .map_or(Value::Null, |text| Value::from_text(text.clone())))
     }
 
     /// The namespace that `name` resolves to through the connection's
     /// search order, for a pragma that takes the name of a table, view or
     /// index. The inner statement runs without the search path, as every
-    /// engine statement does, so the name is qualified for it. None when no
-    /// namespace of the search order has the object, which leaves the
-    /// pragma its own default.
+    /// engine statement does, so the name is qualified for it. None for a
+    /// schema table, and when no namespace of the search order has the
+    /// object, which leaves the pragma its own default.
     fn namespace_of_object(&self, name: &str) -> Option<String> {
         let names_an_index = match self.pragma_name.as_str() {
             "index_info" | "index_xinfo" => true,
             "table_info" | "table_xinfo" | "index_list" | "foreign_key_list"
-            | "foreign_key_check" => false,
+            | "foreign_key_check" | "integrity_check" | "quick_check" => false,
             _ => return None,
         };
         let name = normalize_ident(name);
+        // Every database has a schema table, which Schema::get_table finds
+        // under each of its names, so the search below would take
+        // sqlite_schema from temp once temp exists, and sqlite_temp_master
+        // from main before. The schema tables resolve by the catalog's own
+        // rule, whatever the search order: leave them unqualified, as SQLite's
+        // pragmaVtabFilter leaves every name, and the pragma finds them as it
+        // does when it runs alone.
+        if !names_an_index
+            && crate::translate::catalog::CatalogContext::namespace_of_schema_table(&name).is_some()
+        {
+            return None;
+        }
         let has_object = |namespace: &crate::Qualifier| {
             let id = namespace.target.id;
             self.conn.with_schema(namespace.database_id(), |schema| {
@@ -524,7 +550,9 @@ impl PragmaVirtualTableCursor {
             )));
         }
 
-        let to_text = |v: &Value| v.to_text().map(str::to_owned);
+        // As SQLite's pragma table reads its arguments with sqlite3_value_text, a
+        // number or a blob is passed as its text, and only NULL leaves it out.
+        let to_text = |v: &Value| v.cast_text_ref().map(Cow::into_owned);
         let (arg, schema) = match args.as_slice() {
             [arg0] if self.has_pragma_arg => (to_text(arg0), None),
             [arg0] => (None, to_text(arg0)),
@@ -533,22 +561,26 @@ impl PragmaVirtualTableCursor {
         };
 
         self.arg = arg;
+        self.schema = schema;
         // VFilter starts a new scan. Reset the position so repeated scans
         // return the same rowids, as SQLite does.
         self.pos = 0;
 
-        // TODO: only synchronous and fts_cache_size support a schema arg so
-        // far. Unblock the rest one by one, then delete this check.
-        if schema.is_some()
-            && !matches!(self.pragma_name.as_str(), "synchronous" | "fts_cache_size")
-        {
-            return Err(LimboError::ParseError(format!(
-                "Schema argument is not supported yet (got schema: '{}')",
-                schema.unwrap()
-            )));
+        // TODO: only synchronous, fts_cache_size, integrity_check and quick_check
+        // support a schema arg so far. Unblock the rest one by one, then delete
+        // this check.
+        if let Some(schema) = &self.schema {
+            if !matches!(
+                self.pragma_name.as_str(),
+                "synchronous" | "fts_cache_size" | "integrity_check" | "quick_check"
+            ) {
+                return Err(LimboError::ParseError(format!(
+                    "Schema argument is not supported yet (got schema: '{schema}')"
+                )));
+            }
         }
 
-        let qualifier = match (&schema, &self.arg) {
+        let qualifier = match (&self.schema, &self.arg) {
             (Some(schema), _) => Some(schema.clone()),
             (None, Some(arg)) => self.namespace_of_object(arg),
             (None, None) => None,

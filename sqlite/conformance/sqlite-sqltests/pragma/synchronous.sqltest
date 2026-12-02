@@ -19,6 +19,16 @@ expect {
     1
 }
 
+# A number as the schema argument is the schema of that name
+test pragma-synchronous-tvf-number-schema-argument {
+    ATTACH ':memory:' AS '0';
+    PRAGMA "0".synchronous=OFF;
+    SELECT * FROM pragma_synchronous(0);
+}
+expect {
+    0
+}
+
 test pragma-synchronous-tvf-unqualified-defaults-to-main {
     SELECT * FROM pragma_synchronous;
 }

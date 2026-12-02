@@ -2612,6 +2612,31 @@ fn test_partial_integrity_check_of_sqlite_schema_checks_freelist(db: TempDatabas
         assert!(!errors.contains("never used"), "PRAGMA {pragma}: {errors}");
     }
     assert_eq!(run_check(&conn, "integrity_check(t1)"), "ok");
+
+    // The table-valued forms find the schema tables as the pragma does:
+    // sqlite_temp_master is the schema table of temp, which exists without a
+    // temp table too, and sqlite_schema is still main's once one exists.
+    let select_check = |sql: &str| -> String {
+        let rows: Vec<(String,)> = conn.exec_rows(sql);
+        rows.into_iter()
+            .map(|(row,)| row)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        select_check("SELECT * FROM pragma_integrity_check('sqlite_temp_master')"),
+        "ok"
+    );
+    conn.execute("CREATE TEMP TABLE tt(x);").unwrap();
+    for sql in [
+        "SELECT * FROM pragma_integrity_check('sqlite_schema')",
+        "SELECT * FROM pragma_integrity_check('sqlite_master')",
+        "SELECT * FROM pragma_quick_check('sqlite_schema')",
+    ] {
+        let errors = select_check(sql);
+        assert!(errors.contains("Freelist: size is"), "{sql}: {errors}");
+        assert!(!errors.contains("never used"), "{sql}: {errors}");
+    }
 }
 
 /// A number is still the most errors to report, also when a table has that

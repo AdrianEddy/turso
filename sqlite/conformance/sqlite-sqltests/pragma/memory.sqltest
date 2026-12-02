@@ -151,6 +151,25 @@ expect {
     0|c0||0||0
 }
 
+# A pragma function reads a number or a blob argument as its text, as SQLite's
+# sqlite3_value_text does
+test pragma-function-number-argument-is-a-table-name {
+    CREATE TABLE "5"(a, b);
+    SELECT name FROM pragma_table_info(5);
+}
+expect {
+    a
+    b
+}
+
+test pragma-function-blob-argument-is-its-text {
+    CREATE TABLE t1(a);
+    SELECT name FROM pragma_table_info(x'7431');
+}
+expect {
+    a
+}
+
 # If the argument passed to the first function call were simply concatenated with the underlying PRAGMA statement,
 # we would end up with: PRAGMA table_info='sqlite_schema';CREATE TABLE foo (c0);SELECT 'bar'. Depending on how many
 # statements are executed at once, at least one of the following would run:
