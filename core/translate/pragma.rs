@@ -45,12 +45,15 @@ fn list_pragmas(program: &mut ProgramBuilder) {
 }
 
 /// Parse max_errors from an optional value expression.
-/// Returns the parsed integer if value is a numeric literal, otherwise returns the default.
+/// Returns the parsed integer if value is a positive numeric literal, otherwise returns the
+/// default. SQLite uses the default for 0 too.
 fn parse_max_errors_from_value(value: &Option<Expr>) -> usize {
     match value {
-        Some(Expr::Literal(Literal::Numeric(n))) => {
-            n.parse::<usize>().unwrap_or(MAX_INTEGRITY_CHECK_ERRORS)
-        }
+        Some(Expr::Literal(Literal::Numeric(n))) => n
+            .parse::<usize>()
+            .ok()
+            .filter(|&max_errors| max_errors > 0)
+            .unwrap_or(MAX_INTEGRITY_CHECK_ERRORS),
         _ => MAX_INTEGRITY_CHECK_ERRORS,
     }
 }

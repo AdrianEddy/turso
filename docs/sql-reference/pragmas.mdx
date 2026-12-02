@@ -674,7 +674,7 @@ Performs a thorough integrity check of the entire database.
 PRAGMA integrity_check;
 -- ok
 
-PRAGMA integrity_check(N);    -- check only the first N errors
+PRAGMA integrity_check(N);    -- report at most N errors (100 if N is 0)
 ```
 
 Returns `ok` if no problems are found, otherwise returns one row per error.

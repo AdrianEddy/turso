@@ -1197,6 +1197,63 @@ fn test_integrity_check_page_never_used(db: TempDatabase) {
         .contains("never used");
 }
 
+/// `PRAGMA integrity_check(0)` reports up to the default number of errors, as
+/// in SQLite. It used to stop after the first one, which hid every problem of
+/// the B-tree pass.
+#[cfg(not(feature = "checksum"))]
+#[turso_macros::test]
+fn test_integrity_check_zero_argument_uses_the_default_limit(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY);")
+        .unwrap();
+    conn.execute("INSERT INTO t1 VALUES (1);").unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+
+    add_unused_pages(&db.path, 3);
+
+    let db = TempDatabase::new_with_existent(&db.path);
+    let conn = db.connect_limbo();
+    let all_errors = run_check(&conn, "integrity_check");
+    assert_eq!(all_errors.matches("never used").count(), 3, "{all_errors}");
+    for pragma in ["integrity_check(0)", "quick_check(0)", "quick_check"] {
+        assert_eq!(run_check(&conn, pragma), all_errors, "PRAGMA {pragma}");
+    }
+}
+
+/// Runs `PRAGMA <pragma>` and returns its rows, one per line.
+#[cfg(not(feature = "checksum"))]
+fn run_check(conn: &Arc<turso_core::Connection>, pragma: &str) -> String {
+    let rows = conn
+        .pragma_query(pragma)
+        .unwrap_or_else(|e| panic!("PRAGMA {pragma} failed: {e}"));
+    rows.into_iter()
+        .map(|row| match row.as_slice() {
+            [Value::Text(text)] => text.as_str().to_string(),
+            other => panic!("PRAGMA {pragma} returned {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Makes the database header claim `count` more pages than the file has, so
+/// that an integrity check of the whole database reports them as never used.
+#[cfg(not(feature = "checksum"))]
+fn add_unused_pages(path: &std::path::Path, count: u32) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut size = [0u8; 4];
+    file.seek(SeekFrom::Start(28)).unwrap();
+    file.read_exact(&mut size).unwrap();
+    let size = u32::from_be_bytes(size) + count;
+    file.seek(SeekFrom::Start(28)).unwrap();
+    file.write_all(&size.to_be_bytes()).unwrap();
+    file.sync_all().unwrap();
+}
+
 // =============================================================================
 // ERROR CASE TESTS: UniqueViolation
 // =============================================================================
