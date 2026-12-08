@@ -456,6 +456,7 @@ impl Builder {
             db_file: None,
             page_codec: None,
             open_flags: Default::default(),
+            page_size: None,
         };
 
         let url = if let Some(remote_url) = &self.remote_url {

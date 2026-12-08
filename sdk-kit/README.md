@@ -53,6 +53,7 @@ fn main() -> Result<(), TursoError> {
         db_file: None,
         page_codec: None,
         open_flags: OpenFlags::default(),
+        page_size: None,
     });
 
     // Open and connect.

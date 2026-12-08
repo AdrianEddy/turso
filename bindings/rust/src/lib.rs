@@ -185,6 +185,7 @@ pub struct Builder {
     enable_mvcc_passive_checkpoint: bool,
     vfs: IoBackend,
     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
+    page_size: Option<u32>,
     io: Option<Arc<dyn turso_core::IO>>,
 }
 
@@ -206,6 +207,7 @@ impl Builder {
             enable_mvcc_passive_checkpoint: false,
             vfs: IoBackend::Default,
             encryption_opts: None,
+            page_size: None,
             io: None,
         }
     }
@@ -217,6 +219,16 @@ impl Builder {
 
     pub fn with_encryption(mut self, opts: turso_sdk_kit::rsapi::EncryptionOpts) -> Self {
         self.encryption_opts = Some(opts);
+        self
+    }
+
+    /// Select the page size of a new database, in bytes: a power of two from 512 to 65536.
+    /// [`Builder::build`] fails if an existing database has another page size, and with
+    /// [`Error::Misuse`] for an invalid size, before it creates a file. This is the only way to
+    /// choose an encrypted database's page size: it cannot change after the database is opened,
+    /// and `PRAGMA page_size` is refused on one.
+    pub fn page_size(mut self, page_size: u32) -> Self {
+        self.page_size = Some(page_size);
         self
     }
 
@@ -354,6 +366,7 @@ impl Builder {
                 } else {
                     turso_core::OpenFlags::default()
                 },
+                page_size: self.page_size,
             });
         while let Some(io_c) = db.open()?.io() {
             // At this point IO must already be created

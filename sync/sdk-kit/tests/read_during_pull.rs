@@ -202,6 +202,7 @@ fn open(
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         },
         TursoDatabaseSyncConfig {
             cipher: None,

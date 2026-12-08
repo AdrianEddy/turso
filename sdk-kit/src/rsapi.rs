@@ -18,10 +18,11 @@ use tracing_subscriber::{
     EnvFilter, Layer,
 };
 use turso_core::{
-    storage::database::DatabaseFile, types::AsValueRef, ConnectOpts, Connection, Database,
-    DatabaseOpts, DatabaseStorage, EncryptionKey, IOResult, LimboError, OpenDbAsyncState,
-    OpenFlags, OpenOptions, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId,
-    PageLocation, QueryMode, Statement, StepResult, IO,
+    storage::{database::DatabaseFile, sqlite3_ondisk::PageSize},
+    types::AsValueRef,
+    ConnectOpts, Connection, Database, DatabaseOpts, DatabaseStorage, EncryptionKey, IOResult,
+    LimboError, OpenDbAsyncState, OpenFlags, OpenOptions, PageCodec, PageCodecContext,
+    PageCodecHeaderInfo, PageCodecId, PageLocation, QueryMode, Statement, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -188,6 +189,11 @@ pub struct TursoDatabaseConfig {
 
     /// database open flags
     pub open_flags: OpenFlags,
+
+    /// optional page size, in bytes, of a new database: a power of two from 512 to 65536
+    /// opening an existing database whose page size differs fails
+    /// an encrypted database's page size cannot change after open, so it can be chosen only here
+    pub page_size: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -563,6 +569,7 @@ impl TursoDatabaseConfig {
                 None
             },
             open_flags,
+            page_size: None,
         })
     }
 }
@@ -605,6 +612,7 @@ pub struct TursoDatabaseOpenState {
     db_file: Option<Arc<dyn DatabaseStorage>>,
     opts: Option<DatabaseOpts>,
     open_flags: OpenFlags,
+    page_size: Option<PageSize>,
     open_db_state: OpenDbAsyncState,
 }
 
@@ -622,6 +630,7 @@ impl TursoDatabaseOpenState {
             db_file: None,
             opts: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
             open_db_state: OpenDbAsyncState::new(),
         }
     }
@@ -1017,6 +1026,18 @@ impl TursoDatabase {
                     if let Some(encryption) = &self.config.encryption {
                         encryption.validate()?;
                     }
+                    // An invalid page size must not leave a new, empty database file either.
+                    let page_size = self
+                        .config
+                        .page_size
+                        .map(|size| {
+                            PageSize::new(size).ok_or_else(|| {
+                                TursoError::Misuse(format!(
+                                    "page size must be a power of two from 512 to 65536 bytes, got {size}"
+                                ))
+                            })
+                        })
+                        .transpose()?;
 
                     let mut open_flags = self.config.open_flags;
                     if opts.enable_multiprocess_wal {
@@ -1033,6 +1054,7 @@ impl TursoDatabase {
                     state.db_file = Some(db_file);
                     state.opts = Some(opts);
                     state.open_flags = open_flags;
+                    state.page_size = page_size;
                     state.phase = TursoDatabaseOpenPhase::Opening;
                 }
 
@@ -1050,12 +1072,15 @@ impl TursoDatabase {
                     let opts = state.opts.expect("opts must be initialized in Init phase");
                     let open_flags = state.open_flags;
 
-                    let options = OpenOptions::new(Arc::new(SqliteDialect))
+                    let mut options = OpenOptions::new(Arc::new(SqliteDialect))
                         .storage(db_file)
                         .flags(open_flags)
                         .db_opts(opts)
                         .encryption(self.config.encryption.clone())
                         .page_codec(self.config.page_codec.clone());
+                    if let Some(page_size) = state.page_size {
+                        options = options.page_size(page_size);
+                    }
                     match Database::open_async(
                         &mut state.open_db_state,
                         io.clone(),
@@ -1957,6 +1982,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         }
     }
 
@@ -2127,6 +2153,7 @@ mod tests {
             db_file: None,
             page_codec: Some(codec),
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2224,6 +2251,7 @@ mod tests {
                 reserved_bytes: 1,
             })),
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
 
         let error = db.open().unwrap_err();
@@ -2252,6 +2280,7 @@ mod tests {
                 db_file: None,
                 page_codec: None,
                 open_flags: OpenFlags::default(),
+                page_size: None,
             });
             let result = db.open().unwrap();
             assert!(!result.is_io());
@@ -2315,6 +2344,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         assert!(!db.open().unwrap().is_io());
         let conn = db.connect().unwrap();
@@ -2354,6 +2384,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         assert!(!db.open().unwrap().is_io());
         let conn = db.connect().unwrap();
@@ -2499,6 +2530,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         assert!(!db.open().unwrap().is_io());
         let conn = db.connect().unwrap();
@@ -2535,6 +2567,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2557,6 +2590,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2589,6 +2623,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2614,6 +2649,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2666,6 +2702,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2727,6 +2764,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2761,6 +2799,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2792,6 +2831,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2819,6 +2859,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2847,6 +2888,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2899,6 +2941,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -2989,6 +3032,7 @@ mod tests {
                     db_file: None,
                     page_codec: None,
                     open_flags: OpenFlags::default(),
+                    page_size: None,
                 });
                 let result = db.open().unwrap();
                 assert!(!result.is_io());
@@ -3031,6 +3075,7 @@ mod tests {
                     db_file: None,
                     page_codec: None,
                     open_flags: OpenFlags::default(),
+                    page_size: None,
                 });
                 let result = db.open().unwrap();
                 assert!(!result.is_io());
@@ -3059,6 +3104,7 @@ mod tests {
                     db_file: None,
                     page_codec: None,
                     open_flags: OpenFlags::default(),
+                    page_size: None,
                 });
                 assert!(db.open().is_err(), "Opening with wrong key should fail");
             }
@@ -3075,6 +3121,7 @@ mod tests {
                     db_file: None,
                     page_codec: None,
                     open_flags: OpenFlags::default(),
+                    page_size: None,
                 });
                 let result = db.open();
                 println!("result: {result:?}");
@@ -3112,6 +3159,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let _ = db_a.open().unwrap();
         let conn_a = db_a.connect().unwrap();
@@ -3151,6 +3199,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let _ = db_a2.open().unwrap();
         let conn_a2 = db_a2.connect().unwrap();
@@ -3187,6 +3236,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());
@@ -3223,6 +3273,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            page_size: None,
         });
         let result = db.open().unwrap();
         assert!(!result.is_io());

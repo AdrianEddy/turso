@@ -823,6 +823,97 @@ async fn test_encryption() {
     }
 }
 
+async fn read_page_size(conn: &turso::Connection) -> i64 {
+    let mut rows = conn.query("PRAGMA page_size", ()).await.unwrap();
+    let row = rows
+        .next()
+        .await
+        .unwrap()
+        .expect("PRAGMA page_size returns a row");
+    row.get::<i64>(0).unwrap()
+}
+
+#[tokio::test]
+async fn test_builder_page_size_selects_the_page_size_of_a_new_database() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let encryption_opts = EncryptionOpts {
+        hexkey: "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327".to_string(),
+        cipher: "aegis256".to_string(),
+    };
+    for encrypted in [false, true] {
+        let db_file = temp_dir.path().join(format!("page-size-{encrypted}.db"));
+        let db_file = db_file.to_str().unwrap();
+        let builder = || {
+            let builder = Builder::new_local(db_file);
+            if encrypted {
+                builder
+                    .experimental_encryption(true)
+                    .with_encryption(encryption_opts.clone())
+            } else {
+                builder
+            }
+        };
+
+        // A new database takes the page size, and every connection to it reads it.
+        {
+            let db = builder().page_size(8192).build().await.unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute("CREATE TABLE test (value INTEGER)", ())
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO test VALUES (1)", ())
+                .await
+                .unwrap();
+            assert_eq!(read_page_size(&conn).await, 8192, "encrypted: {encrypted}");
+            let other = db.connect().unwrap();
+            assert_eq!(read_page_size(&other).await, 8192, "encrypted: {encrypted}");
+        }
+
+        // The database opens again at its page size, asked for or not.
+        for page_size in [Some(8192), None] {
+            let mut reopen = builder();
+            if let Some(page_size) = page_size {
+                reopen = reopen.page_size(page_size);
+            }
+            let db = reopen.build().await.unwrap();
+            let conn = db.connect().unwrap();
+            assert_eq!(read_page_size(&conn).await, 8192, "encrypted: {encrypted}");
+            let mut rows = conn.query("SELECT count(*) FROM test", ()).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<i64>(0).unwrap(), 1, "encrypted: {encrypted}");
+        }
+
+        // Another page size is refused.
+        let error = builder().page_size(4096).build().await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Error(message)
+                    if message == "page size mismatch: requested 4096 bytes, database uses 8192 bytes"
+            ),
+            "encrypted: {encrypted}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_builder_page_size_rejects_an_invalid_size_before_creating_the_file() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_file = temp_dir.path().join("invalid-page-size.db");
+    for page_size in [0, 511, 1000, 4097, 131072] {
+        let error = Builder::new_local(db_file.to_str().unwrap())
+            .page_size(page_size)
+            .build()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Misuse(_)), "{page_size}: {error}");
+        assert!(
+            !db_file.exists(),
+            "{page_size}: the database file was created"
+        );
+    }
+}
+
 #[tokio::test]
 /// This results in a panic if the query isn't correctly reset
 async fn test_query_without_reset_does_not_panic() {
