@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, Once, RwLock, Weak,
+        Arc, Mutex, Once, PoisonError, RwLock, Weak,
     },
     task::Waker,
     time::Duration,
@@ -1563,8 +1563,19 @@ pub struct TursoStatement {
 
 impl Drop for TursoStatement {
     fn drop(&mut self) {
-        self.stmts.lock().unwrap().remove(&self.stmt_id);
-        let statement = self.handle.lock().unwrap().take();
+        // A panic in a step leaves the statement's locks poisoned, since the step held them, and
+        // the statement is dropped while that panic unwinds. A second panic here would abort the
+        // process instead of letting the caller catch the first, so a poisoned lock is taken as
+        // it is: the statement is dropped as any other.
+        self.stmts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.stmt_id);
+        let statement = self
+            .handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(statement) = statement {
             self.concurrent_guard.drop_statement(statement);
         }
@@ -1874,10 +1885,13 @@ mod tests {
     use std::{
         ffi::{c_char, c_void},
         mem::MaybeUninit,
-        sync::Arc,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
     };
     use turso_core::{
-        LimboError, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, Value,
+        LimboError, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, Value, IO,
     };
 
     #[test]
@@ -2369,6 +2383,144 @@ mod tests {
 
         drop(token);
         assert!(!conn.connection.is_in_write_tx());
+    }
+
+    /// A memory IO whose next fsync, once armed, fails through its completion, as `UringIO`
+    /// reports a failed fsync.
+    struct FailingSyncIo {
+        inner: Arc<turso_core::MemoryIO>,
+        fail_next_sync: Arc<AtomicBool>,
+    }
+
+    struct FailingSyncFile {
+        inner: Arc<dyn turso_core::File>,
+        fail_next_sync: Arc<AtomicBool>,
+    }
+
+    impl turso_core::Clock for FailingSyncIo {
+        fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
+            self.inner.current_time_monotonic()
+        }
+
+        fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
+            self.inner.current_time_wall_clock()
+        }
+    }
+
+    impl IO for FailingSyncIo {
+        fn open_file(
+            &self,
+            path: &str,
+            flags: OpenFlags,
+            direct: bool,
+        ) -> turso_core::Result<Arc<dyn turso_core::File>> {
+            Ok(Arc::new(FailingSyncFile {
+                inner: self.inner.open_file(path, flags, direct)?,
+                fail_next_sync: self.fail_next_sync.clone(),
+            }))
+        }
+
+        fn remove_file(&self, path: &str) -> turso_core::Result<()> {
+            self.inner.remove_file(path)
+        }
+    }
+
+    impl turso_core::File for FailingSyncFile {
+        fn lock_file(&self, exclusive: bool) -> turso_core::Result<()> {
+            self.inner.lock_file(exclusive)
+        }
+
+        fn unlock_file(&self) -> turso_core::Result<()> {
+            self.inner.unlock_file()
+        }
+
+        fn pread(
+            &self,
+            pos: u64,
+            c: turso_core::Completion,
+        ) -> turso_core::Result<turso_core::Completion> {
+            self.inner.pread(pos, c)
+        }
+
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<turso_core::Buffer>,
+            c: turso_core::Completion,
+        ) -> turso_core::Result<turso_core::Completion> {
+            self.inner.pwrite(pos, buffer, c)
+        }
+
+        fn sync(
+            &self,
+            c: turso_core::Completion,
+            sync_type: turso_core::io::FileSyncType,
+        ) -> turso_core::Result<turso_core::Completion> {
+            if self.fail_next_sync.swap(false, Ordering::SeqCst) {
+                c.error(turso_core::CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "sync",
+                ));
+                return Ok(c);
+            }
+            self.inner.sync(c, sync_type)
+        }
+
+        fn size(&self) -> turso_core::Result<u64> {
+            self.inner.size()
+        }
+
+        fn truncate(
+            &self,
+            len: u64,
+            c: turso_core::Completion,
+        ) -> turso_core::Result<turso_core::Completion> {
+            self.inner.truncate(len, c)
+        }
+    }
+
+    /// A statement whose step panics is dropped while the panic unwinds, with its locks poisoned
+    /// by then. Dropping it must not panic again, which would abort the process: the caller's
+    /// `catch_unwind` gets the panic. The step here panics on a failed WAL fsync, which
+    /// `data_sync_retry` off makes a panic.
+    #[test]
+    pub fn test_statement_whose_step_panicked_drops_without_aborting() {
+        let fail_next_sync = Arc::new(AtomicBool::new(false));
+        let db = TursoDatabase::new(TursoDatabaseConfig {
+            path: "statement-whose-step-panicked.db".to_string(),
+            experimental_features: None,
+            async_io: false,
+            encryption: None,
+            vfs: IoBackend::Default,
+            io: Some(Arc::new(FailingSyncIo {
+                inner: Arc::new(turso_core::MemoryIO::new()),
+                fail_next_sync: fail_next_sync.clone(),
+            })),
+            db_file: None,
+            page_codec: None,
+            open_flags: OpenFlags::default(),
+        });
+        assert!(!db.open().unwrap().is_io());
+        let conn = db.connect().unwrap();
+        for sql in ["PRAGMA synchronous = FULL", "CREATE TABLE t (x)"] {
+            conn.prepare_single(sql).unwrap().execute(None).unwrap();
+        }
+
+        fail_next_sync.store(true, Ordering::SeqCst);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut stmt = conn.prepare_single("INSERT INTO t VALUES (1)").unwrap();
+            stmt.execute(None)
+        }));
+        let payload = panicked.expect_err("the failed fsync must make the step panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("fsync error (data_sync_retry=off)"),
+            "{message}"
+        );
     }
 
     #[test]
